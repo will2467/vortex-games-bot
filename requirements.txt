@@ -1,0 +1,5 @@
+# vortex-games-bot
+Flask
+requests
+gunicorn
+psycopg2-binary
