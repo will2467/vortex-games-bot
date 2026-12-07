@@ -1,4 +1,3 @@
-
 import os
 import uuid
 import hmac
@@ -11,11 +10,6 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 
-# ==================================================
-# VORTEX GAMES - PACOTE COMPLETO
-# R$ 15,00 PELOS DOIS DOWNLOADS
-# ==================================================
-
 app = Flask(__name__)
 
 logging.basicConfig(
@@ -24,10 +18,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("vortex-games")
 
-# ==================================================
 # CONFIGURAÇÕES
-# ==================================================
-
 DATABASE_URL = os.getenv("DATABASE_URL")
 MP_ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN")
 MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET")
@@ -38,20 +29,18 @@ TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
-# Adicionaremos os endereços do canal e grupo no Render
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 SUPPORT_GROUP_URL = os.getenv("SUPPORT_GROUP_URL", "").strip()
 
-PRICE = Decimal("15.00")
+CHANNEL_CHAT_ID = "@GTA5MobileDownloads"
+BOT_URL = "https://t.me/GTAMobileDownloadsBR_bot"
 
-PACKAGE_NAME = "Pacote VORTEX GAMES"
+PRICE = Decimal("15.00")
 DOWNLOAD_64_ENV = "DOWNLOAD_URL_64GB"
 DOWNLOAD_LITE_ENV = "DOWNLOAD_URL_LITE"
 
-# ==================================================
-# BANCO DE DADOS
-# ==================================================
 
+# BANCO DE DADOS
 def get_db():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL não configurada")
@@ -82,7 +71,6 @@ def init_db():
                 )
             """)
 
-            # Atualiza tabelas antigas sem apagar os pedidos
             cur.execute("""
                 ALTER TABLE orders
                 ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP
@@ -95,10 +83,8 @@ def init_db():
 
         conn.commit()
 
-# ==================================================
-# TELEGRAM
-# ==================================================
 
+# TELEGRAM
 def telegram(method, data):
     if not TELEGRAM_TOKEN:
         raise RuntimeError("TELEGRAM_TOKEN não configurado")
@@ -129,14 +115,47 @@ def send_message(chat_id, message, keyboard=None):
     return telegram("sendMessage", data)
 
 
+# NOVA FUNÇÃO: PUBLICAÇÃO NO CANAL
+def publish_channel_post():
+
+    keyboard = {
+        "inline_keyboard": [[
+            {
+                "text": "🛒 COMPRAR AGORA",
+                "url": BOT_URL
+            }
+        ]]
+    }
+
+    message = (
+        "🎮 GTA 5 MOBILE — VORTEX GAMES\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "🔥 PACOTE COMPLETO DISPONÍVEL!\n\n"
+        "📦 GTA Mobile Completo — 64 GB\n"
+        "📦 GTA Mobile Lite — 31 GB\n\n"
+        "💰 VALOR ÚNICO: R$ 15,00\n\n"
+        "Você recebe os DOIS links de download "
+        "com uma única compra!\n\n"
+        "💳 PIX ou cartão de crédito\n"
+        "⚡ Entrega automática após confirmação "
+        "do pagamento.\n\n"
+        "👇 Clique no botão abaixo para comprar!\n\n"
+        "© Vortex Game — Todos os direitos reservados."
+    )
+
+    return send_message(
+        CHANNEL_CHAT_ID,
+        message,
+        keyboard
+    )
+
+
 def show_menu(chat_id):
     keyboard = {
-        "inline_keyboard": [
-            [{
-                "text": "💜 COMPRAR PACOTE COMPLETO — R$ 15,00",
-                "callback_data": "buy:bundle"
-            }]
-        ]
+        "inline_keyboard": [[{
+            "text": "💜 COMPRAR PACOTE COMPLETO — R$ 15,00",
+            "callback_data": "buy:bundle"
+        }]]
     }
 
     if CHANNEL_URL:
@@ -170,10 +189,8 @@ def show_menu(chat_id):
         keyboard
     )
 
-# ==================================================
-# CRIAÇÃO DO PAGAMENTO
-# ==================================================
 
+# CRIAÇÃO DO PAGAMENTO
 def create_payment(telegram_id):
 
     if not MP_ACCESS_TOKEN:
@@ -270,10 +287,8 @@ def create_payment(telegram_id):
 
     return checkout_url
 
-# ==================================================
-# VALIDAÇÃO DO WEBHOOK MERCADO PAGO
-# ==================================================
 
+# VALIDAÇÃO DO WEBHOOK MERCADO PAGO
 def validate_mp_signature():
 
     if not MP_WEBHOOK_SECRET:
@@ -310,10 +325,8 @@ def validate_mp_signature():
 
     return hmac.compare_digest(calculated_hash, received_hash)
 
-# ==================================================
-# CONFIRMAÇÃO E ENTREGA DOS DOIS DOWNLOADS
-# ==================================================
 
+# CONFIRMAÇÃO E ENTREGA DOS DOIS DOWNLOADS
 def process_payment(payment_id):
 
     response = requests.get(
@@ -356,7 +369,6 @@ def process_payment(payment_id):
     telegram_id = None
     should_deliver = False
 
-    # Reserva uma tentativa de entrega para evitar envios duplicados
     with get_db() as conn:
         with conn.cursor() as cur:
 
@@ -490,10 +502,8 @@ def process_payment(payment_id):
         except Exception:
             log.exception("Não foi possível notificar o administrador")
 
-# ==================================================
-# ROTAS DO SISTEMA
-# ==================================================
 
+# ROTAS
 @app.route("/", methods=["GET"])
 def home():
     return "VORTEX GAMES - Sistema online", 200
@@ -543,6 +553,25 @@ def telegram_webhook():
 
             if text in ("/start", "/menu"):
                 show_menu(chat_id)
+
+            # COMANDO ADMINISTRATIVO PARA PUBLICAR NO CANAL
+            elif text == "/publicar":
+
+                if not ADMIN_CHAT_ID or str(chat_id) != str(ADMIN_CHAT_ID):
+                    send_message(chat_id, "⛔ Você não tem permissão para isso.")
+                else:
+                    try:
+                        publish_channel_post()
+                        send_message(
+                            chat_id,
+                            "✅ Publicação enviada ao canal GTA 5 Mobile!"
+                        )
+                    except Exception:
+                        log.exception("Erro ao publicar no canal")
+                        send_message(
+                            chat_id,
+                            "❌ Não foi possível publicar. Verifique as permissões do bot no canal."
+                        )
 
         callback = update.get("callback_query")
 
@@ -629,10 +658,8 @@ def payment_error():
 def payment_pending():
     return "Pagamento pendente. Aguarde a confirmação.", 200
 
-# ==================================================
-# INICIALIZAÇÃO
-# ==================================================
 
+# INICIALIZAÇÃO
 try:
     init_db()
     log.info("Banco de dados inicializado")
