@@ -4,7 +4,7 @@ import uuid
 import hmac
 import hashlib
 import logging
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import requests
 import psycopg2
@@ -12,7 +12,8 @@ from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 
 # ==================================================
-# VORTEX GAMES - SISTEMA DE VENDAS
+# VORTEX GAMES - PACOTE COMPLETO
+# R$ 15,00 PELOS DOIS DOWNLOADS
 # ==================================================
 
 app = Flask(__name__)
@@ -21,7 +22,6 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
-
 log = logging.getLogger("vortex-games")
 
 # ==================================================
@@ -38,20 +38,15 @@ TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
+# Adicionaremos os endereços do canal e grupo no Render
+CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
+SUPPORT_GROUP_URL = os.getenv("SUPPORT_GROUP_URL", "").strip()
+
 PRICE = Decimal("15.00")
 
-PRODUCTS = {
-    "64": {
-        "name": "GTA Mobile Completo",
-        "size": "64 GB",
-        "download_env": "DOWNLOAD_URL_64GB"
-    },
-    "lite": {
-        "name": "GTA Mobile Lite",
-        "size": "31 GB",
-        "download_env": "DOWNLOAD_URL_LITE"
-    }
-}
+PACKAGE_NAME = "Pacote VORTEX GAMES"
+DOWNLOAD_64_ENV = "DOWNLOAD_URL_64GB"
+DOWNLOAD_LITE_ENV = "DOWNLOAD_URL_LITE"
 
 # ==================================================
 # BANCO DE DADOS
@@ -81,9 +76,23 @@ def init_db():
                     mp_preference_id TEXT,
                     mp_payment_id TEXT UNIQUE,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    paid_at TIMESTAMP
+                    paid_at TIMESTAMP,
+                    delivered_at TIMESTAMP,
+                    delivery_started_at TIMESTAMP
                 )
             """)
+
+            # Atualiza tabelas antigas sem apagar os pedidos
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP
+            """)
+
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS delivery_started_at TIMESTAMP
+            """)
+
         conn.commit()
 
 # ==================================================
@@ -96,13 +105,9 @@ def telegram(method, data):
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
 
-    response = requests.post(
-        url,
-        json=data,
-        timeout=20
-    )
-
+    response = requests.post(url, json=data, timeout=20)
     response.raise_for_status()
+
     result = response.json()
 
     if not result.get("ok"):
@@ -128,29 +133,40 @@ def show_menu(chat_id):
     keyboard = {
         "inline_keyboard": [
             [{
-                "text": "🎮 GTA MOBILE COMPLETO — 64 GB",
-                "callback_data": "buy:64"
-            }],
-            [{
-                "text": "🎮 GTA MOBILE LITE — 31 GB",
-                "callback_data": "buy:lite"
+                "text": "💜 COMPRAR PACOTE COMPLETO — R$ 15,00",
+                "callback_data": "buy:bundle"
             }]
         ]
     }
+
+    if CHANNEL_URL:
+        keyboard["inline_keyboard"].append([{
+            "text": "📢 CANAL OFICIAL",
+            "url": CHANNEL_URL
+        }])
+
+    if SUPPORT_GROUP_URL:
+        keyboard["inline_keyboard"].append([{
+            "text": "💬 GRUPO DE SUPORTE",
+            "url": SUPPORT_GROUP_URL
+        }])
 
     send_message(
         chat_id,
         "💜 VORTEX GAMES\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "Bem-vindo à nossa loja digital!\n\n"
-        "Escolha seu produto:\n\n"
-        "🎮 GTA Mobile Completo — 64 GB\n"
-        "💰 R$ 15,00\n\n"
-        "🎮 GTA Mobile Lite — 31 GB\n"
-        "💰 R$ 15,00\n\n"
+        "🎮 PACOTE COMPLETO\n\n"
+        "📦 GTA Mobile Completo — 64 GB\n"
+        "📦 GTA Mobile Lite — 31 GB\n\n"
+        "💰 PAGAMENTO ÚNICO: R$ 15,00\n\n"
+        "Você recebe os DOIS links de download "
+        "com uma única compra!\n\n"
+        "💳 PIX e cartão de crédito\n"
+        "⚡ Entrega automática após confirmação "
+        "do Mercado Pago.\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "🔒 Pagamento pelo Mercado Pago\n"
-        "⚡ Entrega automática após confirmação",
+        "Escolha abaixo para comprar:",
         keyboard
     )
 
@@ -158,10 +174,7 @@ def show_menu(chat_id):
 # CRIAÇÃO DO PAGAMENTO
 # ==================================================
 
-def create_payment(telegram_id, product_key):
-
-    if product_key not in PRODUCTS:
-        raise ValueError("Produto inválido")
+def create_payment(telegram_id):
 
     if not MP_ACCESS_TOKEN:
         raise RuntimeError("MP_ACCESS_TOKEN não configurado")
@@ -169,7 +182,12 @@ def create_payment(telegram_id, product_key):
     if not BASE_URL:
         raise RuntimeError("URL do servidor não configurada")
 
-    product = PRODUCTS[product_key]
+    download_64 = os.getenv(DOWNLOAD_64_ENV)
+    download_lite = os.getenv(DOWNLOAD_LITE_ENV)
+
+    if not download_64 or not download_lite:
+        raise RuntimeError("Os dois links de download precisam estar configurados")
+
     external_reference = "vortex_" + uuid.uuid4().hex
 
     with get_db() as conn:
@@ -186,14 +204,15 @@ def create_payment(telegram_id, product_key):
             """, (
                 external_reference,
                 telegram_id,
-                product_key,
+                "bundle",
                 PRICE
             ))
         conn.commit()
 
     payload = {
         "items": [{
-            "title": f"{product['name']} - {product['size']}",
+            "title": "Pacote VORTEX GAMES - GTA Mobile 64 GB + Lite 31 GB",
+            "description": "Acesso aos dois links de download",
             "quantity": 1,
             "currency_id": "BRL",
             "unit_price": float(PRICE)
@@ -205,7 +224,17 @@ def create_payment(telegram_id, product_key):
             "failure": BASE_URL + "/pagamento/erro",
             "pending": BASE_URL + "/pagamento/pendente"
         },
-        "auto_return": "approved"
+        "auto_return": "approved",
+        "payment_methods": {
+            "excluded_payment_types": [
+                {"id": "ticket"},
+                {"id": "debit_card"},
+                {"id": "prepaid_card"},
+                {"id": "atm"},
+                {"id": "digital_currency"}
+            ],
+            "installments": 12
+        }
     }
 
     response = requests.post(
@@ -279,13 +308,10 @@ def validate_mp_signature():
         hashlib.sha256
     ).hexdigest()
 
-    return hmac.compare_digest(
-        calculated_hash,
-        received_hash
-    )
+    return hmac.compare_digest(calculated_hash, received_hash)
 
 # ==================================================
-# CONFIRMAÇÃO E ENTREGA
+# CONFIRMAÇÃO E ENTREGA DOS DOIS DOWNLOADS
 # ==================================================
 
 def process_payment(payment_id):
@@ -299,8 +325,8 @@ def process_payment(payment_id):
     )
 
     if not response.ok:
-        log.error("Falha na consulta do pagamento")
-        return
+        log.error("Falha ao consultar pagamento: %s", response.text)
+        raise RuntimeError("Não foi possível consultar o pagamento")
 
     payment = response.json()
 
@@ -312,7 +338,13 @@ def process_payment(payment_id):
         log.warning("Moeda inválida")
         return
 
-    if Decimal(str(payment.get("transaction_amount", "0"))) != PRICE:
+    try:
+        paid_amount = Decimal(str(payment.get("transaction_amount", "0")))
+    except InvalidOperation:
+        log.warning("Valor de pagamento inválido")
+        return
+
+    if paid_amount != PRICE:
         log.warning("Valor incorreto")
         return
 
@@ -321,14 +353,16 @@ def process_payment(payment_id):
     if not external_reference:
         return
 
-    product_key = None
     telegram_id = None
+    should_deliver = False
 
+    # Reserva uma tentativa de entrega para evitar envios duplicados
     with get_db() as conn:
         with conn.cursor() as cur:
 
             cur.execute("""
-                SELECT telegram_id, product, status, amount
+                SELECT telegram_id, product, status, amount,
+                       delivered_at, delivery_started_at
                 FROM orders
                 WHERE external_reference = %s
                 FOR UPDATE
@@ -340,61 +374,121 @@ def process_payment(payment_id):
                 log.warning("Pedido não encontrado")
                 return
 
-            if order["status"] == "paid":
+            if order["product"] != "bundle":
+                log.warning("Pedido não corresponde ao pacote")
                 return
 
             if Decimal(str(order["amount"])) != PRICE:
                 log.warning("Valor do pedido inválido")
                 return
 
-            product_key = order["product"]
-            telegram_id = order["telegram_id"]
+            if order["status"] not in ("pending", "paid"):
+                return
+
+            if order["status"] == "pending":
+                cur.execute("""
+                    UPDATE orders
+                    SET status = 'paid',
+                        mp_payment_id = %s,
+                        paid_at = CURRENT_TIMESTAMP
+                    WHERE external_reference = %s
+                      AND status = 'pending'
+                """, (str(payment_id), external_reference))
+
+            if order["delivered_at"] is not None:
+                log.info("Pedido já entregue")
+                return
 
             cur.execute("""
                 UPDATE orders
-                SET status = 'paid',
-                    mp_payment_id = %s,
-                    paid_at = CURRENT_TIMESTAMP
+                SET delivery_started_at = CURRENT_TIMESTAMP
                 WHERE external_reference = %s
-                  AND status = 'pending'
-            """, (str(payment_id), external_reference))
+                  AND (
+                    delivery_started_at IS NULL
+                    OR delivery_started_at < CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+                  )
+                RETURNING telegram_id
+            """, (external_reference,))
+
+            reservation = cur.fetchone()
+
+            if reservation:
+                telegram_id = reservation["telegram_id"]
+                should_deliver = True
 
         conn.commit()
 
-    product = PRODUCTS.get(product_key)
-
-    if not product:
+    if not should_deliver:
+        log.info("Entrega já está em andamento ou foi concluída")
         return
 
-    download_url = os.getenv(product["download_env"])
+    download_64 = os.getenv(DOWNLOAD_64_ENV)
+    download_lite = os.getenv(DOWNLOAD_LITE_ENV)
 
-    if not download_url:
-        log.error("Link de download não configurado")
-        return
+    if not download_64 or not download_lite:
+        log.error("Links de download não configurados")
+        raise RuntimeError("Links de download ausentes")
 
-    send_message(
-        telegram_id,
+    message = (
         "✅ PAGAMENTO CONFIRMADO!\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        f"🎮 {product['name']}\n"
-        f"📦 Versão: {product['size']}\n"
-        "💰 Valor: R$ 15,00\n\n"
-        "📥 SEU DOWNLOAD:\n"
-        f"{download_url}\n\n"
+        "💜 VORTEX GAMES\n"
+        "🎮 SEU PACOTE COMPLETO ESTÁ LIBERADO!\n\n"
+        "💰 Valor pago: R$ 15,00\n\n"
+        "📦 DOWNLOAD 1 — GTA MOBILE COMPLETO\n"
+        "📱 Versão: 64 GB\n"
+        f"{download_64}\n\n"
+        "📦 DOWNLOAD 2 — GTA MOBILE LITE\n"
+        "📱 Versão: 31 GB\n"
+        f"{download_lite}\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Você recebeu os DOIS downloads "
+        "com uma única compra!\n\n"
         "Obrigado por comprar na VORTEX GAMES! 💜"
     )
 
+    try:
+        send_message(telegram_id, message)
+
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE orders
+                    SET delivered_at = CURRENT_TIMESTAMP,
+                        delivery_started_at = NULL
+                    WHERE external_reference = %s
+                """, (external_reference,))
+            conn.commit()
+
+    except Exception:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE orders
+                    SET delivery_started_at = NULL
+                    WHERE external_reference = %s
+                      AND delivered_at IS NULL
+                """, (external_reference,))
+            conn.commit()
+
+        log.exception("Falha na entrega pelo Telegram")
+        raise
+
     if ADMIN_CHAT_ID:
-        send_message(
-            ADMIN_CHAT_ID,
-            "💰 NOVA VENDA CONFIRMADA\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"Produto: {product['name']}\n"
-            f"Versão: {product['size']}\n"
-            "Valor: R$ 15,00\n"
-            f"Cliente Telegram: {telegram_id}\n"
-            f"Pagamento: {payment_id}"
-        )
+        try:
+            send_message(
+                ADMIN_CHAT_ID,
+                "💰 NOVA VENDA CONFIRMADA\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                "Produto: Pacote VORTEX GAMES\n"
+                "Conteúdo: 64 GB + 31 GB\n"
+                "Valor: R$ 15,00\n"
+                f"Cliente Telegram: {telegram_id}\n"
+                f"Pagamento: {payment_id}\n"
+                "Entrega: enviada"
+            )
+        except Exception:
+            log.exception("Não foi possível notificar o administrador")
 
 # ==================================================
 # ROTAS DO SISTEMA
@@ -461,35 +555,29 @@ def telegram_webhook():
             telegram_id = callback["from"]["id"]
             data = callback.get("data", "")
 
-            if data.startswith("buy:"):
-                product_key = data.split(":", 1)[1]
+            if data == "buy:bundle":
+                checkout_url = create_payment(telegram_id)
 
-                if product_key not in PRODUCTS:
-                    send_message(chat_id, "Produto inválido.")
-                else:
-                    checkout_url = create_payment(
-                        telegram_id,
-                        product_key
-                    )
+                keyboard = {
+                    "inline_keyboard": [[{
+                        "text": "💳 PAGAR R$ 15,00",
+                        "url": checkout_url
+                    }]]
+                }
 
-                    keyboard = {
-                        "inline_keyboard": [[{
-                            "text": "💳 PAGAR AGORA",
-                            "url": checkout_url
-                        }]]
-                    }
-
-                    product = PRODUCTS[product_key]
-
-                    send_message(
-                        chat_id,
-                        "🛒 PEDIDO GERADO!\n\n"
-                        f"Produto: {product['name']}\n"
-                        f"Versão: {product['size']}\n"
-                        "Valor: R$ 15,00\n\n"
-                        "Clique abaixo para realizar o pagamento.",
-                        keyboard
-                    )
+                send_message(
+                    chat_id,
+                    "🛒 PACOTE COMPLETO GERADO!\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+                    "📦 GTA Mobile Completo — 64 GB\n"
+                    "📦 GTA Mobile Lite — 31 GB\n\n"
+                    "💰 VALOR ÚNICO: R$ 15,00\n\n"
+                    "Você receberá os dois links após "
+                    "a confirmação do pagamento.\n\n"
+                    "💳 PIX ou cartão de crédito.\n"
+                    "Clique abaixo para pagar:",
+                    keyboard
+                )
 
     except Exception:
         log.exception("Erro no webhook Telegram")
@@ -506,22 +594,30 @@ def mercadopago_webhook():
 
     data = request.get_json(silent=True) or {}
 
-    if data.get("type") == "payment":
-        payment_id = request.args.get("data.id")
+    payment_id = request.args.get("data.id")
 
-        if payment_id:
-            try:
-                process_payment(payment_id)
-            except Exception:
-                log.exception("Erro ao processar pagamento")
-                return "Erro interno", 500
+    if not payment_id:
+        payment_id = (data.get("data") or {}).get("id")
+
+    event_type = data.get("type") or request.args.get("type")
+
+    if event_type == "payment" and payment_id:
+        try:
+            process_payment(payment_id)
+        except Exception:
+            log.exception("Erro ao processar pagamento")
+            return "Erro interno", 500
 
     return jsonify({"ok": True}), 200
 
 
 @app.route("/pagamento/sucesso")
 def payment_success():
-    return "Pagamento recebido. Aguarde a confirmação pelo Telegram.", 200
+    return (
+        "Pagamento recebido. Aguarde a confirmação "
+        "e os dois links pelo Telegram.",
+        200
+    )
 
 
 @app.route("/pagamento/erro")
@@ -564,4 +660,3 @@ def register_telegram_webhook():
 
 
 register_telegram_webhook()
-  
