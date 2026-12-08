@@ -19,7 +19,7 @@ logging.basicConfig(
 log = logging.getLogger("vortex-games")
 
 # ============================================================
-# CONFIGURAÇÕES
+# CONFIGURACOES
 # ============================================================
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -37,17 +37,16 @@ SUPPORT_GROUP_URL = os.getenv("SUPPORT_GROUP_URL", "").strip()
 
 CHANNEL_CHAT_ID = "@GTA5MobileDownloads"
 BOT_URL = "https://t.me/GTAMobileDownloadsBR_bot"
-
 PRICE = Decimal("15.00")
 
-# Canal PRIVADO onde os três arquivos serão armazenados.
-# O bot precisa ser administrador desse canal.
+# Canal PRIVADO onde os quatro itens ficam armazenados.
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID")
 
-# IDs das mensagens que contêm os arquivos no canal privado.
-GTA_APK_MESSAGE_ID = os.getenv("GTA_APK_MESSAGE_ID")
-ADRENO_MESSAGE_ID = os.getenv("ADRENO_MESSAGE_ID")
-MALI_MESSAGE_ID = os.getenv("MALI_MESSAGE_ID")
+# Cada variavel recebe o ID da mensagem correspondente no canal privado.
+GTA_FULL_MESSAGE_ID = os.getenv("GTA_FULL_MESSAGE_ID")  # GTA Completo 64 GB
+GTA_LITE_MESSAGE_ID = os.getenv("GTA_LITE_MESSAGE_ID")  # GTA Lite 31 GB
+EXTRA_FILE_MESSAGE_ID = os.getenv("EXTRA_FILE_MESSAGE_ID")  # Arquivo extra
+INSTALL_VIDEO_MESSAGE_ID = os.getenv("INSTALL_VIDEO_MESSAGE_ID")  # Video
 
 DELIVERY_LOCK_MINUTES = 10
 
@@ -58,11 +57,12 @@ DELIVERY_LOCK_MINUTES = 10
 
 def get_db():
     if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL não configurada")
+        raise RuntimeError("DATABASE_URL nao configurada")
 
     return psycopg2.connect(
         DATABASE_URL,
-        cursor_factory=RealDictCursor
+        cursor_factory=RealDictCursor,
+        connect_timeout=15
     )
 
 
@@ -86,27 +86,16 @@ def init_db():
                 )
             """)
 
-            # Migrações para instalações que já possuem a tabela orders.
-            cur.execute("""
-                ALTER TABLE orders
-                ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP
-            """)
-            cur.execute("""
-                ALTER TABLE orders
-                ADD COLUMN IF NOT EXISTS delivery_started_at TIMESTAMP
-            """)
-            cur.execute("""
-                ALTER TABLE orders
-                ADD COLUMN IF NOT EXISTS delivered_apk BOOLEAN NOT NULL DEFAULT FALSE
-            """)
-            cur.execute("""
-                ALTER TABLE orders
-                ADD COLUMN IF NOT EXISTS delivered_adreno BOOLEAN NOT NULL DEFAULT FALSE
-            """)
-            cur.execute("""
-                ALTER TABLE orders
-                ADD COLUMN IF NOT EXISTS delivered_mali BOOLEAN NOT NULL DEFAULT FALSE
-            """)
+            migrations = [
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_full BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_lite BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_extra BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_video BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_started_at TIMESTAMP",
+            ]
+            for sql in migrations:
+                cur.execute(sql)
 
         conn.commit()
 
@@ -117,48 +106,44 @@ def init_db():
 
 def telegram(method, data):
     if not TELEGRAM_TOKEN:
-        raise RuntimeError("TELEGRAM_TOKEN não configurado")
+        raise RuntimeError("TELEGRAM_TOKEN nao configurado")
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
-
     response = requests.post(url, json=data, timeout=30)
     response.raise_for_status()
 
     result = response.json()
-
     if not result.get("ok"):
-        description = result.get("description", "Erro desconhecido")
-        raise RuntimeError(f"Erro na API do Telegram: {description}")
-
+        raise RuntimeError(
+            "Erro na API do Telegram: " +
+            result.get("description", "erro desconhecido")
+        )
     return result
 
 
 def send_message(chat_id, message, keyboard=None):
-    data = {
+    payload = {
         "chat_id": chat_id,
         "text": message,
         "disable_web_page_preview": True
     }
-
     if keyboard:
-        data["reply_markup"] = keyboard
+        payload["reply_markup"] = keyboard
+    return telegram("sendMessage", payload)
 
-    return telegram("sendMessage", data)
+
+def answer_callback(callback_id, message=None):
+    payload = {"callback_query_id": callback_id}
+    if message:
+        payload["text"] = message
+    return telegram("answerCallbackQuery", payload)
 
 
 def copy_product_file(chat_id, message_id):
-    """
-    Copia para a conversa do comprador um arquivo já publicado
-    no canal privado de armazenamento.
-
-    O bot precisa ser administrador do canal privado e ter acesso
-    à mensagem indicada pelo respectivo ID.
-    """
     if not STORAGE_CHAT_ID:
-        raise RuntimeError("STORAGE_CHAT_ID não configurado")
-
+        raise RuntimeError("STORAGE_CHAT_ID nao configurado")
     if not message_id:
-        raise RuntimeError("ID de mensagem de arquivo não configurado")
+        raise RuntimeError("ID de mensagem de arquivo nao configurado")
 
     return telegram("copyMessage", {
         "chat_id": chat_id,
@@ -168,75 +153,39 @@ def copy_product_file(chat_id, message_id):
 
 
 def configured_files():
+    required = [
+        ("GTA 5 Mobile Completo - 64 GB", GTA_FULL_MESSAGE_ID, "delivered_full"),
+        ("GTA 5 Mobile Lite - 31 GB", GTA_LITE_MESSAGE_ID, "delivered_lite"),
+        ("Arquivo extra", EXTRA_FILE_MESSAGE_ID, "delivered_extra"),
+        ("Video de instalacao", INSTALL_VIDEO_MESSAGE_ID, "delivered_video"),
+    ]
+
     missing = []
+    for label, message_id, column in required:
+        if not message_id:
+            missing.append(column)
 
     if not STORAGE_CHAT_ID:
         missing.append("STORAGE_CHAT_ID")
-    if not GTA_APK_MESSAGE_ID:
-        missing.append("GTA_APK_MESSAGE_ID")
-    if not ADRENO_MESSAGE_ID:
-        missing.append("ADRENO_MESSAGE_ID")
-    if not MALI_MESSAGE_ID:
-        missing.append("MALI_MESSAGE_ID")
 
     if missing:
         raise RuntimeError(
-            "Configurações de armazenamento ausentes: " + ", ".join(missing)
+            "Configuracoes de entrega ausentes: " + ", ".join(missing)
         )
 
-    # Validar os IDs antes de iniciar a entrega.
     try:
-        int(GTA_APK_MESSAGE_ID)
-        int(ADRENO_MESSAGE_ID)
-        int(MALI_MESSAGE_ID)
+        for _, message_id, _ in required:
+            int(message_id)
     except (TypeError, ValueError):
-        raise RuntimeError("Os IDs das mensagens dos arquivos precisam ser numéricos")
+        raise RuntimeError("Os IDs das quatro mensagens precisam ser numericos")
 
-    return [
-        ("GTA APK com Mod Menu", GTA_APK_MESSAGE_ID, "delivered_apk"),
-        ("Driver GPU Adreno", ADRENO_MESSAGE_ID, "delivered_adreno"),
-        ("Driver GPU Mali", MALI_MESSAGE_ID, "delivered_mali"),
-    ]
-
-
-# ============================================================
-# PUBLICAÇÃO NO CANAL
-# ============================================================
-
-def publish_channel_post():
-    keyboard = {
-        "inline_keyboard": [[
-            {
-                "text": "🛒 COMPRAR AGORA",
-                "url": BOT_URL
-            }
-        ]]
-    }
-
-    message = (
-        "🎮 GTA 5 MOBILE — VORTEX GAMES\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "🔥 PACOTE DIGITAL DISPONÍVEL!\n\n"
-        "📦 GTA 5 APK com Mod Menu\n"
-        "🎮 Driver gráfico para GPU Adreno\n"
-        "🎮 Driver gráfico para GPU Mali\n\n"
-        "💰 VALOR ÚNICO: R$ 15,00\n\n"
-        "📥 Os três arquivos são enviados pelo bot "
-        "após a confirmação do pagamento.\n\n"
-        "💳 PIX ou cartão de crédito\n"
-        "⚡ Entrega automática após confirmação "
-        "do Mercado Pago.\n\n"
-        "👇 Clique no botão abaixo para comprar!\n\n"
-        "© VORTEX GAMES — Todos os direitos reservados."
-    )
-
-    return send_message(CHANNEL_CHAT_ID, message, keyboard)
+    return required
 
 
 def show_menu(chat_id):
     keyboard = {
         "inline_keyboard": [[{
-            "text": "💜 COMPRAR PACOTE — R$ 15,00",
+            "text": "💜 COMPRAR PACOTE - R$ 15,00",
             "callback_data": "buy:bundle"
         }]]
     }
@@ -257,32 +206,32 @@ def show_menu(chat_id):
         chat_id,
         "💜 VORTEX GAMES\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Bem-vindo à nossa loja digital!\n\n"
+        "Bem-vindo a nossa loja digital!\n\n"
         "🎮 PACOTE GTA 5 MOBILE\n\n"
-        "📦 GTA 5 APK com Mod Menu\n"
-        "🎮 Driver GPU Adreno\n"
-        "🎮 Driver GPU Mali\n\n"
-        "💰 PAGAMENTO ÚNICO: R$ 15,00\n\n"
-        "Você recebe os três arquivos após a "
-        "confirmação do Mercado Pago.\n\n"
-        "💳 PIX e cartão de crédito\n"
-        "⚡ Entrega automática pelo Telegram.\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
+        "📦 GTA Completo - 64 GB\n"
+        "📦 GTA Lite - 31 GB\n"
+        "🎁 Um arquivo extra\n"
+        "🎬 Video de instalacao\n\n"
+        "💰 PAGAMENTO UNICO: R$ 15,00\n\n"
+        "Os quatro itens serao enviados aqui no Telegram "
+        "apos a confirmacao do Mercado Pago.\n\n"
+        "💳 PIX ou cartao, conforme as opcoes liberadas "
+        "no checkout.\n"
+        "⚡ Entrega automatica apos a aprovacao.\n\n"
         "Escolha abaixo para comprar:",
         keyboard
     )
 
 
 # ============================================================
-# CRIAÇÃO DO PAGAMENTO
+# MERCADO PAGO
 # ============================================================
 
 def create_payment(telegram_id):
     if not MP_ACCESS_TOKEN:
-        raise RuntimeError("MP_ACCESS_TOKEN não configurado")
-
+        raise RuntimeError("MP_ACCESS_TOKEN nao configurado")
     if not BASE_URL:
-        raise RuntimeError("URL do servidor não configurada")
+        raise RuntimeError("RENDER_EXTERNAL_URL nao configurada")
 
     external_reference = "vortex_" + uuid.uuid4().hex
 
@@ -290,27 +239,18 @@ def create_payment(telegram_id):
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO orders (
-                    external_reference,
-                    telegram_id,
-                    product,
-                    amount,
-                    status
+                    external_reference, telegram_id, product, amount, status
                 )
                 VALUES (%s, %s, %s, %s, 'pending')
-            """, (
-                external_reference,
-                telegram_id,
-                "bundle",
-                PRICE
-            ))
+            """, (external_reference, telegram_id, "bundle", PRICE))
         conn.commit()
 
     payload = {
         "items": [{
-            "title": "Pacote VORTEX GAMES - GTA 5 Mobile + Mod Menu + Drivers",
+            "title": "Pacote VORTEX GAMES - GTA 5 Mobile",
             "description": (
-                "GTA 5 APK com Mod Menu, driver gráfico Adreno "
-                "e driver gráfico Mali"
+                "GTA Completo 64 GB, GTA Lite 31 GB, "
+                "um arquivo extra e video de instalacao"
             ),
             "quantity": 1,
             "currency_id": "BRL",
@@ -348,15 +288,14 @@ def create_payment(telegram_id):
 
     if not response.ok:
         log.error("Erro Mercado Pago: %s", response.text)
-        raise RuntimeError("Falha ao gerar pagamento")
+        raise RuntimeError("Falha ao gerar pagamento no Mercado Pago")
 
     result = response.json()
-
     checkout_url = result.get("init_point")
     preference_id = result.get("id")
 
     if not checkout_url or not preference_id:
-        raise RuntimeError("Resposta inválida do Mercado Pago")
+        raise RuntimeError("Resposta invalida do Mercado Pago")
 
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -370,12 +309,9 @@ def create_payment(telegram_id):
     return checkout_url
 
 
-# ============================================================
-# VALIDAÇÃO DO WEBHOOK MERCADO PAGO
-# ============================================================
-
 def validate_mp_signature():
     if not MP_WEBHOOK_SECRET:
+        log.error("MP_WEBHOOK_SECRET nao configurada")
         return False
 
     signature = request.headers.get("x-signature", "")
@@ -383,7 +319,6 @@ def validate_mp_signature():
     data_id = request.args.get("data.id", "")
 
     parts = {}
-
     for item in signature.split(","):
         if "=" in item:
             key, value = item.strip().split("=", 1)
@@ -392,15 +327,10 @@ def validate_mp_signature():
     timestamp = parts.get("ts")
     received_hash = parts.get("v1")
 
-    if not timestamp or not received_hash or not data_id:
+    if not timestamp or not received_hash or not data_id or not request_id:
         return False
 
-    manifest = (
-        f"id:{data_id};"
-        f"request-id:{request_id};"
-        f"ts:{timestamp};"
-    )
-
+    manifest = f"id:{data_id};request-id:{request_id};ts:{timestamp};"
     calculated_hash = hmac.new(
         MP_WEBHOOK_SECRET.encode(),
         manifest.encode(),
@@ -411,28 +341,22 @@ def validate_mp_signature():
 
 
 # ============================================================
-# ENTREGA DOS TRÊS ARQUIVOS
+# ENTREGA AUTOMATICA
 # ============================================================
 
 def mark_file_delivered(external_reference, column_name):
-    # O nome da coluna vem exclusivamente da lista fixa em configured_files().
-    allowed_columns = {
-        "delivered_apk",
-        "delivered_adreno",
-        "delivered_mali"
+    allowed = {
+        "delivered_full", "delivered_lite",
+        "delivered_extra", "delivered_video"
     }
-
-    if column_name not in allowed_columns:
-        raise RuntimeError("Coluna de entrega inválida")
+    if column_name not in allowed:
+        raise RuntimeError("Coluna de entrega invalida")
 
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                f"""
-                UPDATE orders
-                SET {column_name} = TRUE
-                WHERE external_reference = %s
-                """,
+                f"UPDATE orders SET {column_name} = TRUE "
+                "WHERE external_reference = %s",
                 (external_reference,)
             )
         conn.commit()
@@ -440,48 +364,44 @@ def mark_file_delivered(external_reference, column_name):
 
 def process_payment(payment_id):
     if not MP_ACCESS_TOKEN:
-        raise RuntimeError("MP_ACCESS_TOKEN não configurado")
+        raise RuntimeError("MP_ACCESS_TOKEN nao configurado")
 
     response = requests.get(
         f"https://api.mercadopago.com/v1/payments/{payment_id}",
-        headers={
-            "Authorization": f"Bearer {MP_ACCESS_TOKEN}"
-        },
+        headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
         timeout=30
     )
 
     if not response.ok:
         log.error("Falha ao consultar pagamento: %s", response.text)
-        raise RuntimeError("Não foi possível consultar o pagamento")
+        raise RuntimeError("Nao foi possivel consultar o pagamento")
 
     payment = response.json()
 
     if payment.get("status") != "approved":
-        log.info("Pagamento ainda não aprovado")
+        log.info("Pagamento %s ainda nao aprovado", payment_id)
         return
 
     if payment.get("currency_id") != "BRL":
-        log.warning("Moeda inválida")
+        log.warning("Pagamento com moeda diferente de BRL")
         return
 
     try:
         paid_amount = Decimal(str(payment.get("transaction_amount", "0")))
     except (InvalidOperation, TypeError):
-        log.warning("Valor de pagamento inválido")
+        log.warning("Valor de pagamento invalido")
         return
 
     if paid_amount != PRICE:
-        log.warning("Valor incorreto")
+        log.warning("Valor de pagamento diferente de R$ 15,00")
         return
 
     external_reference = payment.get("external_reference")
     if not external_reference:
-        log.warning("Pagamento sem external_reference")
+        log.warning("Pagamento sem referencia externa")
         return
 
-    # Valida a configuração antes de reservar a entrega.
     files_to_deliver = configured_files()
-
     telegram_id = None
     should_deliver = False
     already_delivered = False
@@ -490,29 +410,28 @@ def process_payment(payment_id):
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT telegram_id, product, status, amount,
-                       delivered_at, delivery_started_at,
-                       delivered_apk, delivered_adreno, delivered_mali
+                       delivered_at, delivered_full, delivered_lite,
+                       delivered_extra, delivered_video
                 FROM orders
                 WHERE external_reference = %s
                 FOR UPDATE
             """, (external_reference,))
-
             order = cur.fetchone()
 
             if not order:
-                log.warning("Pedido não encontrado")
+                log.warning("Pedido nao encontrado: %s", external_reference)
                 return
 
             if order["product"] != "bundle":
-                log.warning("Pedido não corresponde ao pacote")
+                log.warning("Produto do pedido invalido")
                 return
 
             if Decimal(str(order["amount"])) != PRICE:
-                log.warning("Valor do pedido inválido")
+                log.warning("Valor registrado no pedido invalido")
                 return
 
             if order["status"] not in ("pending", "paid"):
-                log.warning("Status do pedido não permite entrega")
+                log.warning("Status do pedido nao permite entrega")
                 return
 
             if order["status"] == "pending":
@@ -539,7 +458,6 @@ def process_payment(payment_id):
                       )
                     RETURNING telegram_id
                 """, (external_reference, DELIVERY_LOCK_MINUTES))
-
                 reservation = cur.fetchone()
 
                 if reservation:
@@ -549,20 +467,19 @@ def process_payment(payment_id):
         conn.commit()
 
     if already_delivered:
-        log.info("Pedido já entregue")
+        log.info("Pedido ja entregue: %s", external_reference)
         return
 
     if not should_deliver:
-        log.info("Entrega já está em andamento")
+        log.info("Entrega ja esta em andamento: %s", external_reference)
         return
 
     try:
-        # Envia os arquivos um por um. Após cada cópia bem-sucedida,
-        # grava o progresso no banco para permitir retomada em caso de falha.
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT delivered_apk, delivered_adreno, delivered_mali
+                    SELECT delivered_full, delivered_lite,
+                           delivered_extra, delivered_video
                     FROM orders
                     WHERE external_reference = %s
                 """, (external_reference,))
@@ -570,24 +487,25 @@ def process_payment(payment_id):
 
         for label, message_id, progress_column in files_to_deliver:
             if progress[progress_column]:
-                log.info("Arquivo já entregue anteriormente: %s", label)
+                log.info("Item ja enviado anteriormente: %s", label)
                 continue
 
             copy_product_file(telegram_id, message_id)
             mark_file_delivered(external_reference, progress_column)
             progress[progress_column] = True
-            log.info("Arquivo entregue: %s", label)
+            log.info("Item enviado: %s", label)
 
         send_message(
             telegram_id,
             "✅ PAGAMENTO CONFIRMADO!\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
             "💜 VORTEX GAMES\n"
-            "🎮 SEU PACOTE ESTÁ LIBERADO!\n\n"
-            "📦 GTA 5 APK com Mod Menu\n"
-            "🎮 Driver GPU Adreno\n"
-            "🎮 Driver GPU Mali\n\n"
-            "Os três arquivos foram enviados acima.\n\n"
+            "🎮 SEU PACOTE ESTA LIBERADO!\n\n"
+            "📦 GTA 5 Mobile Completo - 64 GB\n"
+            "📦 GTA 5 Mobile Lite - 31 GB\n"
+            "🎁 Arquivo extra\n"
+            "🎬 Video de instalacao\n\n"
+            "Os quatro itens foram enviados acima.\n\n"
             "Obrigado por comprar na VORTEX GAMES! 💜"
         )
 
@@ -611,8 +529,7 @@ def process_payment(payment_id):
                       AND delivered_at IS NULL
                 """, (external_reference,))
             conn.commit()
-
-        log.exception("Falha na entrega pelo Telegram")
+        log.exception("Falha na entrega dos arquivos")
         raise
 
     if ADMIN_CHAT_ID:
@@ -620,38 +537,70 @@ def process_payment(payment_id):
             send_message(
                 ADMIN_CHAT_ID,
                 "💰 NOVA VENDA CONFIRMADA\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
                 "Produto: Pacote VORTEX GAMES\n"
-                "Conteúdo: APK + Adreno + Mali\n"
+                "Conteudo: GTA Completo + Lite + arquivo extra + video\n"
                 "Valor: R$ 15,00\n"
                 f"Cliente Telegram: {telegram_id}\n"
                 f"Pagamento: {payment_id}\n"
-                "Entrega: concluída"
+                "Entrega: concluida"
             )
         except Exception:
-            log.exception("Não foi possível notificar o administrador")
+            log.exception("Nao foi possivel notificar o administrador")
 
 
 # ============================================================
-# ROTAS
+# WEBHOOK DO TELEGRAM
 # ============================================================
 
-@app.route("/", methods=["GET"])
-def home():
-    return "VORTEX GAMES - Sistema online", 200
+@app.route("/telegram-webhook", methods=["POST"])
+def telegram_webhook():
+    if not TELEGRAM_WEBHOOK_SECRET:
+        return "TELEGRAM_WEBHOOK_SECRET nao configurado", 500
 
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+    if not hmac.compare_digest(received_secret, TELEGRAM_WEBHOOK_SECRET):
+        return "Nao autorizado", 401
 
-@app.route("/health", methods=["GET"])
-def health():
+    update = request.get_json(silent=True) or {}
+
     try:
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
+        message = update.get("message")
+        if message:
+            chat_id = message["chat"]["id"]
+            message_text = (message.get("text") or "").strip()
 
-        return jsonify({
-            "status": "online",
-            "database": "connected"
-        }), 200
+            if message_text in ("/start", "/start@GTAMobileDownloadsBR_bot",
+                                "/menu", "/menu@GTAMobileDownloadsBR_bot"):
+                show_menu(chat_id)
 
-    except Exception:
-        log.exc
+            elif message_text.startswith("/suporte"):
+                if SUPPORT_GROUP_URL:
+                    send_message(
+                        chat_id,
+                        "💬 Para falar com o suporte, acesse:\n" +
+                        SUPPORT_GROUP_URL
+                    )
+                else:
+                    send_message(
+                        chat_id,
+                        "💬 Entre em contato pelo canal oficial da VORTEX GAMES."
+                    )
+
+            elif message_text.startswith("/publicar"):
+                result = publish_channel_post()
+                send_message(chat_id, "✅ Publicacao enviada ao canal.")
+
+        callback = update.get("callback_query")
+        if callback:
+            callback_id = callback["id"]
+            data = callback.get("data", "")
+            chat_id = callback["message"]["chat"]["id"]
+            telegram_id = callback["from"]["id"]
+
+            if data == "buy:bundle":
+                answer_callback(callback_id, "Gerando seu pagamento...")
+                try:
+                    checkout_url = create_payment(telegram_id)
+                    send_message
