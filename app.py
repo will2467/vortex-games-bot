@@ -3,7 +3,7 @@ import uuid
 import hmac
 import hashlib
 import logging
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import requests
 import psycopg2
@@ -30,7 +30,7 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/GTA5MobileDownloads").strip
 CHANNEL_CHAT_ID = os.getenv("CHANNEL_CHAT_ID", "@GTA5MobileDownloads").strip()
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "-1005703342961").strip()
 
-# Os IDs abaixo correspondem às mensagens do canal privado de arquivos:
+# IDs das mensagens no canal privado:
 # 7 = GTA completo; 8 = GTA Lite; 9 = arquivo extra; 10 = vídeo.
 DELIVERIES = [
     ("GTA 5 Mobile Completo", os.getenv("GTA_FULL_MESSAGE_ID", "7").strip(), "delivered_full"),
@@ -190,7 +190,6 @@ def deliver(reference):
     missing = [label for label, mid, _ in DELIVERIES if not mid]
     if missing:
         raise RuntimeError("IDs de mensagens faltando: " + ", ".join(missing))
-    # Bloqueia a linha enquanto confere e atualiza o progresso da entrega.
     with db() as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM orders WHERE external_reference=%s FOR UPDATE", (reference,))
         order = cur.fetchone()
@@ -354,6 +353,9 @@ def health():
     return jsonify({"ok": True}), 200
 
 
+# O Telegram atualmente chama /telegram-webhook.
+# Mantemos também /webhook/telegram para compatibilidade.
+@app.post("/telegram-webhook")
 @app.post("/webhook/telegram")
 def telegram_webhook():
     if TELEGRAM_WEBHOOK_SECRET:
@@ -413,4 +415,4 @@ except Exception:
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
-    
+            
