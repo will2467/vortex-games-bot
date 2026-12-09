@@ -46,7 +46,6 @@ CHANNEL_URL = os.getenv(
 CHANNEL_CHAT_ID = os.getenv(
     "CHANNEL_CHAT_ID", "@GTA5MobileDownloads"
 ).strip()
-SUPPORT_GROUP_URL = os.getenv("SUPPORT_GROUP_URL", "").strip()
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()
 
 GTA_FULL_MESSAGE_ID = os.getenv("GTA_FULL_MESSAGE_ID", "").strip()
@@ -57,6 +56,7 @@ INSTALL_VIDEO_MESSAGE_ID = os.getenv("INSTALL_VIDEO_MESSAGE_ID", "").strip()
 PRODUCT_NAME = "Pacote GTA 5 Mobile"
 PRODUCT_PRICE = Decimal("15.00")
 HTTP_TIMEOUT = 25
+REMINDER_AFTER_SECONDS = 20 * 60
 
 DELIVERIES = [
     ("GTA 5 Mobile Completo - 64 GB", GTA_FULL_MESSAGE_ID, "delivered_full"),
@@ -141,9 +141,8 @@ def telegram_call(method, payload=None):
             f"Resposta inválida do Telegram (HTTP {response.status_code})."
         ) from exc
     if not response.ok or not data.get("ok"):
-        raise RuntimeError(
-            f"Telegram {method}: {data.get('description', response.text)}"
-        )
+        description = data.get("description", response.text)
+        raise RuntimeError(f"Telegram {method}: {description}")
     return data.get("result")
 
 
@@ -170,14 +169,15 @@ def answer_callback(callback_id, text=""):
 
 
 def main_menu():
-    buttons = [
-        [{"text": "🛒 Comprar pacote — R$ 15,00", "callback_data": "buy:bundle"}],
-        [{"text": "💳 Consultar meu pagamento", "callback_data": "menu:payment"}],
-        [{"text": "📥 Acessar meu download", "callback_data": "menu:download"}],
-        [{"text": "🆘 Falar com atendimento", "callback_data": "menu:support"}],
-        [{"text": "📢 Nosso canal", "url": CHANNEL_URL}],
-    ]
-    return {"inline_keyboard": buttons}
+    return {
+        "inline_keyboard": [
+            [{"text": "🛒 Comprar pacote — R$ 15,00", "callback_data": "buy:bundle"}],
+            [{"text": "💳 Consultar meu pagamento", "callback_data": "menu:payment"}],
+            [{"text": "📥 Acessar meu download", "callback_data": "menu:download"}],
+            [{"text": "🆘 Falar com atendimento", "callback_data": "menu:support"}],
+            [{"text": "📢 Nosso canal", "url": CHANNEL_URL}],
+        ]
+    }
 
 
 def send_welcome(chat_id, first_name=""):
@@ -226,6 +226,7 @@ def handle_message(message):
     telegram_id = sender.get("id")
     first_name = sender.get("first_name", "Cliente")
     username = sender.get("username", "")
+
     if not chat_id or not text:
         return
 
@@ -236,7 +237,7 @@ def handle_message(message):
     elif command == "/suporte":
         send_message(
             chat_id,
-            "🆘 Atendimento VORTEX GAMES\\n\\n"
+            "🆘 Atendimento VORTEX GAMES\n\n"
             "Envie sua dúvida nesta conversa. Nossa equipe receberá sua mensagem.",
         )
     elif command == "/pagamento":
@@ -255,9 +256,9 @@ def handle_message(message):
             username_text = f" (@{username})" if username else ""
             send_message(
                 ADMIN_CHAT_ID,
-                "🆘 NOVA MENSAGEM DE ATENDIMENTO\\n\\n"
-                f"Cliente: {first_name}{username_text}\\n"
-                f"Telegram ID: {telegram_id}\\n"
+                "🆘 NOVA MENSAGEM DE ATENDIMENTO\n\n"
+                f"Cliente: {first_name}{username_text}\n"
+                f"Telegram ID: {telegram_id}\n"
                 f"Mensagem: {safe_text}",
             )
             send_message(
@@ -272,6 +273,52 @@ def handle_message(message):
             )
         else:
             send_message(chat_id, "Use /start para abrir o menu da VORTEX GAMES.")
+
+
+def handle_callback(callback):
+    callback_id = callback.get("id")
+    data = callback.get("data", "")
+    sender = callback.get("from") or {}
+    telegram_id = sender.get("id")
+    message = callback.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+
+    answer_callback(callback_id)
+
+    if not chat_id or not telegram_id:
+        return
+
+    if data == "buy:bundle":
+        try:
+            checkout_url, reference = create_payment(telegram_id)
+            send_message(
+                chat_id,
+                "🛒 Pedido criado com sucesso!\n\n"
+                "Produto: Pacote GTA 5 Mobile\n"
+                "Valor: R$ 15,00\n"
+                f"Pedido: {reference}\n\n"
+                "Toque no botão abaixo para pagar pelo Mercado Pago. "
+                "Os arquivos serão enviados automaticamente após a aprovação.",
+                {"inline_keyboard": [[
+                    {"text": "💳 Pagar R$ 15,00", "url": checkout_url}
+                ]]},
+            )
+        except Exception:
+            log.exception("Erro ao iniciar compra.")
+            send_message(
+                chat_id,
+                "Não consegui criar seu pagamento agora. Tente novamente em alguns minutos.",
+            )
+    elif data == "menu:payment":
+        show_payment_status(chat_id, telegram_id)
+    elif data == "menu:download":
+        show_download_access(chat_id, telegram_id)
+    elif data == "menu:support":
+        send_message(
+            chat_id,
+            "🆘 Atendimento VORTEX GAMES\n\n"
+            "Escreva sua dúvida nesta conversa. Nossa equipe receberá sua mensagem.",
+        )
 
 
 def show_payment_status(chat_id, telegram_id):
@@ -290,23 +337,51 @@ def show_payment_status(chat_id, telegram_id):
     if not order:
         send_message(
             chat_id,
-            "Você ainda não tem pedidos registrados.\\n\\n"
+            "Você ainda não tem pedidos registrados.\n\n"
             "Toque em Comprar pacote para iniciar sua compra.",
             main_menu(),
         )
         return
     status = order["status"]
-    status_text = "✅ Pagamento aprovado" if status == "approved" else "⏳ Aguardando pagamento"
+    status_text = (
+        "✅ Pagamento aprovado"
+        if status == "approved"
+        else "⏳ Aguardando pagamento"
+        if status == "pending"
+        else f"Status: {status}"
+    )
     message = (
-        "💳 CONSULTA DE PAGAMENTO\\n\\n"
-        f"Pedido: {order['external_reference']}\\n"
-        f"Valor: R$ {Decimal(str(order['amount'])):.2f}\\n"
+        "💳 CONSULTA DE PAGAMENTO\n\n"
+        f"Pedido: {order['external_reference']}\n"
+        f"Valor: R$ {Decimal(str(order['amount'])):.2f}\n"
         f"Status: {status_text}"
     )
     if status == "pending":
-        message += "\\n\\nAssim que o Mercado Pago confirmar, seus arquivos serão enviados automaticamente."
+        message += (
+            "\n\nAssim que o Mercado Pago confirmar, seus arquivos "
+            "serão enviados automaticamente."
+        )
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT checkout_url FROM orders WHERE external_reference = %s",
+                    (order["external_reference"],),
+                )
+                checkout = cur.fetchone()
+        if checkout and checkout.get("checkout_url"):
+            send_message(
+                chat_id,
+                message,
+                {"inline_keyboard": [[
+                    {"text": "💳 Continuar pagamento", "url": checkout["checkout_url"]}
+                ]]},
+            )
+            return
     elif status == "approved":
-        message += "\\n\\nSeu pagamento foi confirmado. Use “Acessar meu download” se precisar receber os arquivos novamente."
+        message += (
+            "\n\nSeu pagamento foi confirmado. Use “Acessar meu download” "
+            "se precisar verificar a entrega."
+        )
     send_message(chat_id, message)
 
 
@@ -330,16 +405,19 @@ def show_download_access(chat_id, telegram_id):
     if order["status"] != "approved":
         send_message(
             chat_id,
-            "⏳ Seu pagamento ainda não foi confirmado.\\n\\n"
+            "⏳ Seu pagamento ainda não foi confirmado.\n\n"
             "Os downloads serão liberados automaticamente após a aprovação do Mercado Pago.",
         )
         return
     if all(order[field] for field in (
         "delivered_full", "delivered_lite", "delivered_extra", "delivered_video"
     )):
-        send_message(chat_id, "✅ Sua compra está aprovada e os quatro itens já foram enviados nesta conversa.")
+        send_message(
+            chat_id,
+            "✅ Sua compra está aprovada e os quatro itens já foram enviados nesta conversa.",
+        )
         return
-    send_message(chat_id, "📥 Sua compra está aprovada. Vou reenviar os itens que ainda faltam.")
+    send_message(chat_id, "📥 Sua compra está aprovada. Vou enviar os itens que ainda faltam.")
     deliver_order(order["external_reference"])
 
 
@@ -447,6 +525,8 @@ def verify_mp_signature():
 
 
 def get_mp_payment(payment_id):
+    if not MP_ACCESS_TOKEN:
+        raise RuntimeError("MP_ACCESS_TOKEN não está configurado.")
     response = requests.get(
         f"https://api.mercadopago.com/v1/payments/{payment_id}",
         headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
@@ -464,10 +544,7 @@ def deliver_order(external_reference):
     if not STORAGE_CHAT_ID:
         raise RuntimeError("STORAGE_CHAT_ID não está configurado.")
 
-    missing = [
-        label for label, message_id, _ in DELIVERIES
-        if not message_id
-    ]
+    missing = [label for label, message_id, _ in DELIVERIES if not message_id]
     if missing:
         raise RuntimeError(
             "Faltam IDs de mensagens no Render: " + ", ".join(missing)
@@ -476,80 +553,5 @@ def deliver_order(external_reference):
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT * FROM orders WHERE external_reference = %s FOR UPDATE",
-                (external_reference,),
-            )
-            order = cur.fetchone()
-            if not order:
-                raise RuntimeError("Pedido não encontrado.")
-            if order["status"] != "approved":
-                return
-            telegram_id = order["telegram_id"]
-        conn.commit()
-
-    send_message(
-        telegram_id,
-        "🎉 Pagamento aprovado! Obrigado pela compra na VORTEX GAMES. "
-        "Estou enviando seus quatro itens agora.",
-    )
-
-    for label, message_id, flag in DELIVERIES:
-        with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT {flag} AS done FROM orders WHERE external_reference = %s",
-                    (external_reference,),
-                )
-                row = cur.fetchone()
-            conn.commit()
-
-        if row and row["done"]:
-            continue
-
-        telegram_call("copyMessage", {
-            "chat_id": telegram_id,
-            "from_chat_id": STORAGE_CHAT_ID,
-            "message_id": int(message_id),
-        })
-
-        with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"UPDATE orders SET {flag} = TRUE WHERE external_reference = %s",
-                    (external_reference,),
-                )
-            conn.commit()
-        log.info("Item entregue: %s", label)
-
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE orders
-                SET delivered_at = NOW()
-                WHERE external_reference = %s
-                  AND delivered_full = TRUE
-                  AND delivered_lite = TRUE
-                  AND delivered_extra = TRUE
-                  AND delivered_video = TRUE
-            """, (external_reference,))
-        conn.commit()
-
-    send_message(telegram_id, "✅ Entrega concluída! Os quatro itens foram enviados.")
-    if ADMIN_CHAT_ID:
-        try:
-            send_message(
-                ADMIN_CHAT_ID,
-                "💰 Venda confirmada e entregue!\n"
-                "Produto: Pacote GTA 5 Mobile\n"
-                "Valor: R$ 15,00\n"
-                f"Cliente Telegram: {telegram_id}",
-            )
-        except Exception:
-            log.exception("Não foi possível avisar o administrador.")
-
-
-def process_mp_notification(payment_id):
-    if not MP_ACCESS_TOKEN:
-        raise RuntimeError("MP_ACCESS_TOKEN não está configurado.")
-
-    payment = get_mp_paymen
+                "SELECT * FROM orders WHERE external_reference = %s",
+                (external_ref
