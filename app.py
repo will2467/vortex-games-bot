@@ -1,7 +1,6 @@
 import os
 import uuid
 import hmac
-import hashlib
 import logging
 from decimal import Decimal
 
@@ -22,8 +21,9 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}" if TELEGRAM_TOKEN else ""
 TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-MP_ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN", "").strip()
-MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
+ASAAS_API_KEY = os.getenv("ASAAS_API_KEY", "").strip()
+ASAAS_WEBHOOK_TOKEN = os.getenv("ASAAS_WEBHOOK_TOKEN", "").strip()
+ASAAS_API_URL = os.getenv("ASAAS_API_URL", "https://api.asaas.com/v3").strip().rstrip("/")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
 BASE_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BASE_URL") or "").strip().rstrip("/")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/GTA5MobileDownloads").strip()
@@ -81,6 +81,7 @@ def init_db():
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS mp_payment_id VARCHAR(120)")
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS mp_preference_id VARCHAR(120)")
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT")
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS asaas_checkout_id VARCHAR(120) UNIQUE")
     log.info("Banco de dados pronto.")
 
 
@@ -125,9 +126,37 @@ def welcome(chat_id, name=""):
          menu())
 
 
-def create_payment(telegram_id):
-    if not MP_ACCESS_TOKEN or not BASE_URL:
-        raise RuntimeError("Configure MP_ACCESS_TOKEN e RENDER_EXTERNAL_URL no Render.")
+def asaas_headers():
+    if not ASAAS_API_KEY:
+        raise RuntimeError("ASAAS_API_KEY não configurada no Render.")
+    return {
+        "access_token": ASAAS_API_KEY,
+        "Content-Type": "application/json",
+        "User-Agent": "VortexGamesBot/1.0",
+    }
+
+
+def asaas_request(method, path, **kwargs):
+    response = requests.request(
+        method, f"{ASAAS_API_URL}{path}",
+        headers=asaas_headers(), timeout=TIMEOUT, **kwargs
+    )
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.ok:
+        # Não registrar cabeçalhos nem credenciais nos logs.
+        errors = data.get("errors") or []
+        detail = "; ".join(str(e.get("description", "")) for e in errors if isinstance(e, dict))
+        raise RuntimeError(detail or f"Asaas retornou HTTP {response.status_code}.")
+    return data
+
+
+def create_payment(telegram_id, first_name="Cliente"):
+    if not ASAAS_API_KEY or not BASE_URL:
+        raise RuntimeError("Configure ASAAS_API_KEY e RENDER_EXTERNAL_URL no Render.")
+
     reference = "vortex_" + uuid.uuid4().hex
     with db() as conn, conn.cursor() as cur:
         cur.execute(
@@ -135,36 +164,34 @@ def create_payment(telegram_id):
                VALUES (%s, %s, %s, %s)""",
             (reference, telegram_id, PRODUCT_NAME, PRODUCT_PRICE),
         )
-    preference = {
-        "items": [{
-            "title": PRODUCT_NAME,
-            "description": "GTA completo, GTA Lite, arquivo extra e vídeo de instalação.",
-            "quantity": 1, "currency_id": "BRL", "unit_price": float(PRODUCT_PRICE)
-        }],
-        "external_reference": reference,
-        "notification_url": f"{BASE_URL}/webhook/mercadopago",
-        "back_urls": {
-            "success": f"{BASE_URL}/pagamento/sucesso",
-            "failure": f"{BASE_URL}/pagamento/erro",
-            "pending": f"{BASE_URL}/pagamento/pendente"
+
+    checkout = asaas_request("POST", "/checkouts", json={
+        "billingTypes": ["PIX"],
+        "chargeTypes": ["DETACHED"],
+        "minutesToExpire": 1440,
+        "externalReference": reference,
+        "callback": {
+            "successUrl": f"{BASE_URL}/pagamento/sucesso",
+            "cancelUrl": f"{BASE_URL}/pagamento/erro",
+            "expiredUrl": f"{BASE_URL}/pagamento/pendente",
         },
-        "auto_return": "approved",
-        "metadata": {"telegram_id": str(telegram_id)}
-    }
-    r = requests.post(
-        "https://api.mercadopago.com/checkout/preferences",
-        headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
-        json=preference, timeout=TIMEOUT
-    )
-    data = r.json()
-    if not r.ok or not data.get("init_point"):
-        raise RuntimeError(data.get("message", "Mercado Pago não criou o pagamento."))
+        "items": [{
+            "name": PRODUCT_NAME,
+            "description": "GTA 5 Mobile completo, Lite, arquivo extra e vídeo de instalação.",
+            "quantity": 1,
+            "value": float(PRODUCT_PRICE),
+        }],
+    })
+    checkout_id = checkout.get("id")
+    checkout_url = checkout.get("link")
+    if not checkout_id or not checkout_url:
+        raise RuntimeError("O Asaas não retornou o identificador e o link do Checkout.")
     with db() as conn, conn.cursor() as cur:
         cur.execute(
-            "UPDATE orders SET mp_preference_id=%s, checkout_url=%s WHERE external_reference=%s",
-            (str(data.get("id", "")), data["init_point"], reference)
+            "UPDATE orders SET asaas_checkout_id=%s, checkout_url=%s WHERE external_reference=%s",
+            (str(checkout_id), checkout_url, reference),
         )
-    return data["init_point"], reference
+    return checkout_url, reference
 
 
 def payment_status(chat_id, telegram_id):
@@ -180,7 +207,7 @@ def payment_status(chat_id, telegram_id):
         return
     status = "✅ APROVADO" if order["status"] == "approved" else "⏳ Aguardando pagamento"
     msg = f"💳 Pedido: {order['external_reference']}\nValor: R$ {Decimal(str(order['amount'])):.2f}\nStatus: {status}"
-    keyboard = {"inline_keyboard": [[{"text": "💳 Continuar pagamento", "url": order["checkout_url"]}]]} if order["status"] == "pending" and order["checkout_url"] else None
+    keyboard = {"inline_keyboard": [[{"text": "💳 Abrir cobrança Pix", "url": order["checkout_url"]}]]} if order["status"] == "pending" and order["checkout_url"] else None
     send(chat_id, msg, keyboard)
 
 
@@ -213,61 +240,37 @@ def deliver(reference):
     send(order["telegram_id"], "✅ Pagamento aprovado! Seu pacote VORTEX GAMES foi entregue acima. Bom jogo! 🎮")
 
 
-def process_payment(payment_id):
-    if not payment_id:
+def process_asaas_checkout(checkout_data):
+    checkout_id = checkout_data.get("id")
+    if not checkout_id or checkout_data.get("status") != "PAID":
         return
-    r = requests.get(
-        f"https://api.mercadopago.com/v1/payments/{payment_id}",
-        headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
-        timeout=TIMEOUT
-    )
-    r.raise_for_status()
-    payment = r.json()
-    reference = payment.get("external_reference")
-    if not reference:
-        log.warning("Pagamento sem external_reference: %s", payment_id)
+    billing_types = checkout_data.get("billingTypes") or []
+    charge_types = checkout_data.get("chargeTypes") or []
+    items = checkout_data.get("items") or []
+    total = sum(
+        (Decimal(str(item.get("value", "0"))) * int(item.get("quantity", 0)) for item in items),
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+    if "PIX" not in billing_types or "DETACHED" not in charge_types or total != PRODUCT_PRICE:
+        log.error("Checkout Asaas com forma, modalidade ou valor divergente: %s", checkout_id)
         return
-    amount = Decimal(str(payment.get("transaction_amount", "0"))).quantize(Decimal("0.01"))
-    if payment.get("status") != "approved":
-        log.info("Pagamento %s ainda não aprovado: %s", payment_id, payment.get("status"))
-        return
-    if payment.get("currency_id") != "BRL" or amount != PRODUCT_PRICE:
-        log.error("Valor/moeda incorretos no pagamento %s.", payment_id)
-        return
+
     with db() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT telegram_id, amount FROM orders WHERE external_reference=%s FOR UPDATE",
-            (reference,)
+            """SELECT external_reference, telegram_id, amount, status FROM orders
+               WHERE asaas_checkout_id=%s FOR UPDATE""",
+            (str(checkout_id),),
         )
         order = cur.fetchone()
-        if not order or Decimal(str(order["amount"])).quantize(Decimal("0.01")) != amount:
-            log.error("Pedido não encontrado ou valor divergente: %s", reference)
+        if not order or Decimal(str(order["amount"])).quantize(Decimal("0.01")) != total:
+            log.error("Pedido não encontrado ou valor divergente para Checkout %s", checkout_id)
             return
         cur.execute(
-            """UPDATE orders SET status='approved', paid_at=COALESCE(paid_at,NOW()),
-               mp_payment_id=%s WHERE external_reference=%s""",
-            (str(payment_id), reference)
+            """UPDATE orders SET status='approved', paid_at=COALESCE(paid_at,NOW())
+               WHERE external_reference=%s AND status <> 'approved'""",
+            (order["external_reference"],),
         )
-    deliver(reference)
-
-
-def verify_mp_signature(data_id):
-    if not MP_WEBHOOK_SECRET:
-        log.error("MP_WEBHOOK_SECRET não configurada; webhook recusado.")
-        return False
-    signature = request.headers.get("x-signature", "")
-    request_id = request.headers.get("x-request-id", "")
-    parts = {}
-    for item in signature.split(","):
-        if "=" in item:
-            k, v = item.strip().split("=", 1)
-            parts[k.strip()] = v.strip()
-    ts, received = parts.get("ts"), parts.get("v1")
-    if not ts or not received or not request_id or not data_id:
-        return False
-    manifest = f"id:{str(data_id).lower()};request-id:{request_id};ts:{ts};"
-    expected = hmac.new(MP_WEBHOOK_SECRET.encode(), manifest.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, received)
+    deliver(order["external_reference"])
 
 
 def handle_update(update):
@@ -323,9 +326,12 @@ def handle_update(update):
             return
         if action == "buy":
             try:
-                url, ref = create_payment(telegram_id)
-                send(chat_id, f"🛒 Pedido {ref} criado.\nValor: R$ 15,00\n\nPague pelo botão abaixo. A entrega ocorre somente após aprovação.",
-                     {"inline_keyboard": [[{"text": "💳 Pagar R$ 15,00", "url": url}]]})
+                url, ref = create_payment(telegram_id, (cb.get("from") or {}).get("first_name", "Cliente"))
+                message = (f"🛒 Pedido {ref} criado.\nValor: R$ 15,00\n\n"
+                           "Abra o Checkout seguro do Asaas e conclua o Pix. "
+                           "A entrega acontece somente depois da confirmação oficial do pagamento.")
+                keyboard = {"inline_keyboard": [[{"text": "💠 Pagar R$ 15,00 via Pix", "url": url}]]}
+                send(chat_id, message, keyboard)
             except Exception:
                 log.exception("Falha ao criar pagamento")
                 send(chat_id, "Não consegui gerar o pagamento. Tente novamente em alguns minutos.")
@@ -371,28 +377,30 @@ def telegram_webhook():
     return jsonify({"ok": True})
 
 
-@app.post("/webhook/mercadopago")
-def mercadopago_webhook():
+@app.post("/webhook/asaas")
+def asaas_webhook():
+    if not ASAAS_WEBHOOK_TOKEN:
+        log.error("ASAAS_WEBHOOK_TOKEN não configurado; webhook recusado.")
+        return jsonify({"ok": False}), 503
+    supplied = request.headers.get("asaas-access-token", "")
+    if not hmac.compare_digest(supplied, ASAAS_WEBHOOK_TOKEN):
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
     body = request.get_json(silent=True) or {}
-    data_id = request.args.get("data.id") or request.args.get("id") or (body.get("data") or {}).get("id")
-    topic = request.args.get("type") or body.get("type") or body.get("action", "")
-    if not data_id:
+    if body.get("event") != "CHECKOUT_PAID":
         return jsonify({"ok": True, "ignored": True}), 200
-    if not verify_mp_signature(data_id):
-        return jsonify({"ok": False, "error": "invalid signature"}), 401
-    if topic and "payment" not in str(topic).lower():
-        return jsonify({"ok": True, "ignored": True}), 200
+    checkout = body.get("checkout") or {}
     try:
-        process_payment(str(data_id))
+        process_asaas_checkout(checkout)
     except Exception:
-        log.exception("Erro ao processar notificação Mercado Pago")
+        log.exception("Erro ao processar notificação do Checkout Asaas")
         return jsonify({"ok": False}), 500
     return jsonify({"ok": True}), 200
 
 
 @app.get("/pagamento/sucesso")
 def payment_success():
-    return "Pagamento recebido. A confirmação oficial será feita pelo Mercado Pago; volte ao Telegram para receber os arquivos.", 200
+    return "Pagamento recebido. A confirmação oficial será feita pelo Asaas; volte ao Telegram para receber os arquivos.", 200
 
 
 @app.get("/pagamento/erro")
