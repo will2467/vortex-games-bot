@@ -377,6 +377,7 @@ def telegram_webhook():
     return jsonify({"ok": True})
 
 
+@app.post("/webhook/asaasWebhook")
 @app.post("/webhook/asaas")
 def asaas_webhook():
     if not ASAAS_WEBHOOK_TOKEN:
@@ -424,4 +425,3 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
 
-                    
