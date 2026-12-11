@@ -166,7 +166,7 @@ def create_payment(telegram_id, first_name="Cliente"):
         )
 
     checkout = asaas_request("POST", "/checkouts", json={
-        "billingTypes": ["PIX"],
+        "billingTypes": ["PIX", "CREDIT_CARD"],
         "chargeTypes": ["DETACHED"],
         "minutesToExpire": 1440,
         "externalReference": reference,
@@ -251,7 +251,7 @@ def process_asaas_checkout(checkout_data):
         (Decimal(str(item.get("value", "0"))) * int(item.get("quantity", 0)) for item in items),
         Decimal("0.00"),
     ).quantize(Decimal("0.01"))
-    if "PIX" not in billing_types or "DETACHED" not in charge_types or total != PRODUCT_PRICE:
+    if not any(method in billing_types for method in ("PIX", "CREDIT_CARD")) or "DETACHED" not in charge_types or total != PRODUCT_PRICE:
         log.error("Checkout Asaas com forma, modalidade ou valor divergente: %s", checkout_id)
         return
 
@@ -328,9 +328,9 @@ def handle_update(update):
             try:
                 url, ref = create_payment(telegram_id, (cb.get("from") or {}).get("first_name", "Cliente"))
                 message = (f"🛒 Pedido {ref} criado.\nValor: R$ 15,00\n\n"
-                           "Abra o Checkout seguro do Asaas e conclua o Pix. "
+                           "Abra o Checkout seguro do Asaas e escolha Pix ou cartão de crédito. "
                            "A entrega acontece somente depois da confirmação oficial do pagamento.")
-                keyboard = {"inline_keyboard": [[{"text": "💠 Pagar R$ 15,00 via Pix", "url": url}]]}
+                keyboard = {"inline_keyboard": [[{"text": "💳 Pagar R$ 15,00 — Pix ou Cartão", "url": url}]]}
                 send(chat_id, message, keyboard)
             except Exception:
                 log.exception("Falha ao criar pagamento")
@@ -423,4 +423,5 @@ except Exception:
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
-            
+
+                    
