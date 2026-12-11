@@ -1,7 +1,10 @@
+
 import os
+import time
 import uuid
 import hmac
 import logging
+import threading
 from decimal import Decimal
 
 import requests
@@ -10,50 +13,103 @@ from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
+
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 log = logging.getLogger("vortex-games")
 
-# CONFIGURACAO
+# ==========================================
+# CONFIGURACOES
+# ==========================================
+
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}" if TELEGRAM_TOKEN else ""
-TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-ASAAS_API_KEY = os.getenv("ASAAS_API_KEY", "").strip()
-ASAAS_WEBHOOK_TOKEN = os.getenv("ASAAS_WEBHOOK_TOKEN", "").strip()
-ASAAS_API_URL = os.getenv("ASAAS_API_URL", "https://api.asaas.com/v3").strip().rstrip("/")
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
-BASE_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BASE_URL") or "").strip().rstrip("/")
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/GTA5MobileDownloads").strip()
-CHANNEL_CHAT_ID = os.getenv("CHANNEL_CHAT_ID", "@GTA5MobileDownloads").strip()
-STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "-1005703342961").strip()
+TELEGRAM_API = (
+    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+    if TELEGRAM_TOKEN else ""
+)
 
-# IDs das mensagens no canal privado:
-# 7 = GTA completo; 8 = GTA Lite; 9 = arquivo extra; 10 = vídeo.
-DELIVERIES = [
-    ("GTA 5 Mobile Completo", os.getenv("GTA_FULL_MESSAGE_ID", "7").strip(), "delivered_full"),
-    ("GTA 5 Mobile Lite", os.getenv("GTA_LITE_MESSAGE_ID", "8").strip(), "delivered_lite"),
-    ("Arquivo extra", os.getenv("EXTRA_FILE_MESSAGE_ID", "9").strip(), "delivered_extra"),
-    ("Vídeo de instalação", os.getenv("INSTALL_VIDEO_MESSAGE_ID", "10").strip(), "delivered_video"),
-]
+TELEGRAM_WEBHOOK_SECRET = os.getenv(
+    "TELEGRAM_WEBHOOK_SECRET", ""
+).strip()
+
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
+
+BASE_URL = (
+    os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("BASE_URL")
+    or ""
+).strip().rstrip("/")
+
+PAYMENT_URL = (
+    "https://nubank.com.br/cobrar/dwgc/"
+    "6b1b9a6e-842a-4077-8cb9-9957758ae15a"
+)
+
+CHANNEL_URL = os.getenv(
+    "CHANNEL_URL",
+    "https://t.me/GTA5MobileDownloads"
+).strip()
+
+CHANNEL_CHAT_ID = os.getenv(
+    "CHANNEL_CHAT_ID",
+    "@GTA5MobileDownloads"
+).strip()
+
+STORAGE_CHAT_ID = os.getenv(
+    "STORAGE_CHAT_ID",
+    "-1005703342961"
+).strip()
+
 PRODUCT_NAME = "Pacote GTA 5 Mobile"
 PRODUCT_PRICE = Decimal("15.00")
+
+# Tempo para perguntar sobre o pagamento.
+PAYMENT_DELAY = 6 * 60
+
 TIMEOUT = 25
 
+# IDs das mensagens armazenadas no canal privado.
+DELIVERIES = [
+    ("GTA 5 Mobile Completo",
+     os.getenv("GTA_FULL_MESSAGE_ID", "7"),
+     "delivered_full"),
+
+    ("GTA 5 Mobile Lite",
+     os.getenv("GTA_LITE_MESSAGE_ID", "8"),
+     "delivered_lite"),
+
+    ("Arquivo extra",
+     os.getenv("EXTRA_FILE_MESSAGE_ID", "9"),
+     "delivered_extra"),
+
+    ("Vídeo de instalação",
+     os.getenv("INSTALL_VIDEO_MESSAGE_ID", "10"),
+     "delivered_video"),
+]
+
+
+# ==========================================
+# BANCO DE DADOS
+# ==========================================
 
 def db():
     if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL não configurada no Render.")
+        raise RuntimeError("DATABASE_URL não configurada.")
+
     return psycopg2.connect(
-        DATABASE_URL, cursor_factory=RealDictCursor,
-        connect_timeout=15, sslmode="require"
+        DATABASE_URL,
+        cursor_factory=RealDictCursor,
+        connect_timeout=15,
+        sslmode="require"
     )
 
 
 def init_db():
     with db() as conn, conn.cursor() as cur:
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id SERIAL PRIMARY KEY,
@@ -62,10 +118,12 @@ def init_db():
                 product VARCHAR(200) NOT NULL,
                 amount NUMERIC(10,2) NOT NULL,
                 status VARCHAR(30) NOT NULL DEFAULT 'pending',
-                mp_preference_id VARCHAR(120),
-                mp_payment_id VARCHAR(120) UNIQUE,
-                checkout_url TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                payment_url TEXT,
+                payment_prompt_at TIMESTAMPTZ,
+                prompt_sent_at TIMESTAMPTZ,
+                payment_response VARCHAR(20),
+                proof_file_id TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
                 paid_at TIMESTAMPTZ,
                 delivered_at TIMESTAMPTZ,
                 delivered_full BOOLEAN NOT NULL DEFAULT FALSE,
@@ -74,354 +132,612 @@ def init_db():
                 delivered_video BOOLEAN NOT NULL DEFAULT FALSE
             )
         """)
-        for col in ("delivered_full", "delivered_lite", "delivered_extra", "delivered_video"):
-            cur.execute(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} BOOLEAN NOT NULL DEFAULT FALSE")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS mp_payment_id VARCHAR(120)")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS mp_preference_id VARCHAR(120)")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_url TEXT")
-        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS asaas_checkout_id VARCHAR(120) UNIQUE")
+
+        columns = {
+            "payment_url": "TEXT",
+            "payment_prompt_at": "TIMESTAMPTZ",
+            "prompt_sent_at": "TIMESTAMPTZ",
+            "payment_response": "VARCHAR(20)",
+            "proof_file_id": "TEXT",
+            "paid_at": "TIMESTAMPTZ",
+            "delivered_at": "TIMESTAMPTZ",
+            "delivered_full": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "delivered_lite": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "delivered_extra": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "delivered_video": "BOOLEAN NOT NULL DEFAULT FALSE",
+        }
+
+        for name, definition in columns.items():
+            cur.execute(
+                f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS "
+                f"{name} {definition}"
+            )
+
     log.info("Banco de dados pronto.")
 
+
+# ==========================================
+# TELEGRAM
+# ==========================================
 
 def tg(method, payload=None):
     if not TELEGRAM_API:
         raise RuntimeError("TELEGRAM_TOKEN não configurado.")
-    r = requests.post(f"{TELEGRAM_API}/{method}", json=payload or {}, timeout=TIMEOUT)
-    data = r.json()
-    if not r.ok or not data.get("ok"):
-        raise RuntimeError(f"Telegram: {data.get('description', r.text)}")
+
+    response = requests.post(
+        f"{TELEGRAM_API}/{method}",
+        json=payload or {},
+        timeout=TIMEOUT
+    )
+
+    data = response.json()
+
+    if not response.ok or not data.get("ok"):
+        raise RuntimeError(
+            data.get("description", response.text)
+        )
+
     return data.get("result")
 
 
-def send(chat_id, text, keyboard=None):
-    body = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+def send(chat_id, message, keyboard=None):
+    body = {
+        "chat_id": chat_id,
+        "text": message,
+        "disable_web_page_preview": True
+    }
+
     if keyboard:
         body["reply_markup"] = keyboard
+
     return tg("sendMessage", body)
 
 
 def menu():
-    return {"inline_keyboard": [
-        [{"text": "🛒 Comprar pacote — R$ 15,00", "callback_data": "buy"}],
-        [{"text": "💳 Consultar pagamento", "callback_data": "payment"}],
-        [{"text": "📥 Meus downloads", "callback_data": "download"}],
-        [{"text": "🆘 Atendimento", "callback_data": "support"}],
-        [{"text": "📢 Nosso canal", "url": CHANNEL_URL}],
-    ]}
+    return {
+        "inline_keyboard": [
+            [{
+                "text": "🛒 Comprar pacote — R$ 15,00",
+                "callback_data": "buy"
+            }],
+            [{
+                "text": "💳 Consultar pagamento",
+                "callback_data": "payment"
+            }],
+            [{
+                "text": "📥 Meus downloads",
+                "callback_data": "download"
+            }],
+            [{
+                "text": "🆘 Atendimento",
+                "callback_data": "support"
+            }],
+            [{
+                "text": "📢 Nosso canal",
+                "url": CHANNEL_URL
+            }]
+        ]
+    }
 
 
 def welcome(chat_id, name=""):
     prefix = f"Olá, {name}! 👋\n\n" if name else "Olá! 👋\n\n"
-    send(chat_id, prefix +
-         "Bem-vindo à VORTEX GAMES!\n\n"
-         "🎮 Pacote GTA 5 Mobile — R$ 15,00\n\n"
-         "Você recebe:\n"
-         "• GTA 5 Mobile Completo\n"
-         "• GTA 5 Mobile Lite\n"
-         "• Arquivo extra\n"
-         "• Vídeo de instalação\n\n"
-         "Os arquivos são enviados aqui somente depois da confirmação do pagamento.",
-         menu())
 
-
-def asaas_headers():
-    if not ASAAS_API_KEY:
-        raise RuntimeError("ASAAS_API_KEY não configurada no Render.")
-    return {
-        "access_token": ASAAS_API_KEY,
-        "Content-Type": "application/json",
-        "User-Agent": "VortexGamesBot/1.0",
-    }
-
-
-def asaas_request(method, path, **kwargs):
-    response = requests.request(
-        method, f"{ASAAS_API_URL}{path}",
-        headers=asaas_headers(), timeout=TIMEOUT, **kwargs
+    send(
+        chat_id,
+        prefix +
+        "Bem-vindo à VORTEX GAMES!\n\n"
+        "🎮 Pacote GTA 5 Mobile — R$ 15,00\n\n"
+        "Você recebe:\n"
+        "• GTA 5 Mobile Completo\n"
+        "• GTA 5 Mobile Lite\n"
+        "• Arquivo extra\n"
+        "• Vídeo de instalação\n\n"
+        "A entrega acontece somente após "
+        "a confirmação manual do pagamento.",
+        menu()
     )
-    try:
-        data = response.json()
-    except ValueError:
-        data = {}
-    if not response.ok:
-        # Não registrar cabeçalhos nem credenciais nos logs.
-        errors = data.get("errors") or []
-        detail = "; ".join(str(e.get("description", "")) for e in errors if isinstance(e, dict))
-        raise RuntimeError(detail or f"Asaas retornou HTTP {response.status_code}.")
-    return data
 
 
-def create_payment(telegram_id, first_name="Cliente"):
-    if not ASAAS_API_KEY or not BASE_URL:
-        raise RuntimeError("Configure ASAAS_API_KEY e RENDER_EXTERNAL_URL no Render.")
+# ==========================================
+# CRIAR PEDIDO
+# ==========================================
 
-    reference = "vortex_" + uuid.uuid4().hex
+def create_payment(telegram_id):
+    reference = "vortex_" + uuid.uuid4().hex[:16]
+
     with db() as conn, conn.cursor() as cur:
-        cur.execute(
-            """INSERT INTO orders (external_reference, telegram_id, product, amount)
-               VALUES (%s, %s, %s, %s)""",
-            (reference, telegram_id, PRODUCT_NAME, PRODUCT_PRICE),
-        )
+        cur.execute("""
+            INSERT INTO orders (
+                external_reference,
+                telegram_id,
+                product,
+                amount,
+                status,
+                payment_url,
+                payment_prompt_at
+            )
+            VALUES (
+                %s, %s, %s, %s, 'pending',
+                %s, NOW() + INTERVAL '6 minutes'
+            )
+        """, (
+            reference,
+            telegram_id,
+            PRODUCT_NAME,
+            PRODUCT_PRICE,
+            PAYMENT_URL
+        ))
 
-    checkout = asaas_request("POST", "/checkouts", json={
-        "billingTypes": ["PIX", "CREDIT_CARD"],
-        "chargeTypes": ["DETACHED"],
-        "minutesToExpire": 1440,
-        "externalReference": reference,
-        "callback": {
-            "successUrl": f"{BASE_URL}/pagamento/sucesso",
-            "cancelUrl": f"{BASE_URL}/pagamento/erro",
-            "expiredUrl": f"{BASE_URL}/pagamento/pendente",
-        },
-        "items": [{
-            "name": PRODUCT_NAME,
-            "description": "GTA 5 Mobile completo, Lite, arquivo extra e vídeo de instalação.",
-            "quantity": 1,
-            "value": float(PRODUCT_PRICE),
-        }],
-    })
-    checkout_id = checkout.get("id")
-    checkout_url = checkout.get("link")
-    if not checkout_id or not checkout_url:
-        raise RuntimeError("O Asaas não retornou o identificador e o link do Checkout.")
+    return reference
+
+
+# ==========================================
+# CONSULTAR PEDIDO
+# ==========================================
+
+def get_last_order(telegram_id):
     with db() as conn, conn.cursor() as cur:
-        cur.execute(
-            "UPDATE orders SET asaas_checkout_id=%s, checkout_url=%s WHERE external_reference=%s",
-            (str(checkout_id), checkout_url, reference),
-        )
-    return checkout_url, reference
+        cur.execute("""
+            SELECT *
+            FROM orders
+            WHERE telegram_id = %s
+            ORDER BY created_at DESC
+            LIMIT 1
+        """, (telegram_id,))
+
+        return cur.fetchone()
 
 
 def payment_status(chat_id, telegram_id):
-    with db() as conn, conn.cursor() as cur:
-        cur.execute(
-            """SELECT external_reference, amount, status, checkout_url
-               FROM orders WHERE telegram_id=%s ORDER BY created_at DESC LIMIT 1""",
-            (telegram_id,)
-        )
-        order = cur.fetchone()
-    if not order:
-        send(chat_id, "Você ainda não tem pedidos. Toque em Comprar pacote.", menu())
-        return
-    status = "✅ APROVADO" if order["status"] == "approved" else "⏳ Aguardando pagamento"
-    msg = f"💳 Pedido: {order['external_reference']}\nValor: R$ {Decimal(str(order['amount'])):.2f}\nStatus: {status}"
-    keyboard = {"inline_keyboard": [[{"text": "💳 Abrir cobrança Pix", "url": order["checkout_url"]}]]} if order["status"] == "pending" and order["checkout_url"] else None
-    send(chat_id, msg, keyboard)
+    order = get_last_order(telegram_id)
 
+    if not order:
+        send(
+            chat_id,
+            "Você ainda não possui pedidos.",
+            menu()
+        )
+        return
+
+    status = order["status"]
+
+    if status == "approved":
+        send(chat_id, "✅ Seu pagamento foi aprovado.")
+    elif status == "awaiting_proof":
+        send(
+            chat_id,
+            "📸 Estamos aguardando seu comprovante."
+        )
+    elif status == "review":
+        send(
+            chat_id,
+            "🔎 Seu comprovante está em análise."
+        )
+    elif status == "rejected":
+        send(
+            chat_id,
+            "❌ O comprovante não foi aprovado. "
+            "Entre em contato com o suporte."
+        )
+    else:
+        send(
+            chat_id,
+            "⏳ Seu pedido está aguardando pagamento.\n\n"
+            f"Link para pagar:\n{PAYMENT_URL}"
+        )
+
+
+# ==========================================
+# ENTREGA DOS ARQUIVOS
+# ==========================================
 
 def deliver(reference):
     if not STORAGE_CHAT_ID:
         raise RuntimeError("STORAGE_CHAT_ID não configurado.")
-    missing = [label for label, mid, _ in DELIVERIES if not mid]
-    if missing:
-        raise RuntimeError("IDs de mensagens faltando: " + ", ".join(missing))
+
     with db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT * FROM orders WHERE external_reference=%s FOR UPDATE", (reference,))
+
+        cur.execute("""
+            SELECT *
+            FROM orders
+            WHERE external_reference = %s
+            FOR UPDATE
+        """, (reference,))
+
         order = cur.fetchone()
+
         if not order or order["status"] != "approved":
             return
+
         for label, message_id, flag in DELIVERIES:
+
             if order[flag]:
                 continue
+
             tg("copyMessage", {
                 "chat_id": order["telegram_id"],
                 "from_chat_id": STORAGE_CHAT_ID,
                 "message_id": int(message_id)
             })
-            cur.execute(f"UPDATE orders SET {flag}=TRUE WHERE external_reference=%s", (reference,))
-        cur.execute(
-            """UPDATE orders SET delivered_at=NOW()
-               WHERE external_reference=%s
-               AND delivered_full AND delivered_lite AND delivered_extra AND delivered_video""",
-            (reference,)
-        )
-    send(order["telegram_id"], "✅ Pagamento aprovado! Seu pacote VORTEX GAMES foi entregue acima. Bom jogo! 🎮")
+
+            cur.execute(
+                f"""
+                UPDATE orders
+                SET {flag} = TRUE
+                WHERE external_reference = %s
+                """,
+                (reference,)
+            )
+
+        cur.execute("""
+            UPDATE orders
+            SET delivered_at = COALESCE(delivered_at, NOW())
+            WHERE external_reference = %s
+              AND delivered_full
+              AND delivered_lite
+              AND delivered_extra
+              AND delivered_video
+        """, (reference,))
+
+    send(
+        order["telegram_id"],
+        "✅ Pagamento aprovado!\n\n"
+        "Seu pacote VORTEX GAMES foi enviado acima.\n"
+        "Obrigado pela compra! 🎮"
+    )
 
 
-def process_asaas_checkout(checkout_data):
-    checkout_id = checkout_data.get("id")
-    if not checkout_id or checkout_data.get("status") != "PAID":
-        return
-    billing_types = checkout_data.get("billingTypes") or []
-    charge_types = checkout_data.get("chargeTypes") or []
-    items = checkout_data.get("items") or []
-    total = sum(
-        (Decimal(str(item.get("value", "0"))) * int(item.get("quantity", 0)) for item in items),
-        Decimal("0.00"),
-    ).quantize(Decimal("0.01"))
-    if not any(method in billing_types for method in ("PIX", "CREDIT_CARD")) or "DETACHED" not in charge_types or total != PRODUCT_PRICE:
-        log.error("Checkout Asaas com forma, modalidade ou valor divergente: %s", checkout_id)
-        return
+# ==========================================
+# APROVAÇÃO MANUAL
+# ==========================================
+
+def approve_order(reference, admin_id):
+    if str(admin_id) != ADMIN_CHAT_ID:
+        return False
 
     with db() as conn, conn.cursor() as cur:
-        cur.execute(
-            """SELECT external_reference, telegram_id, amount, status FROM orders
-               WHERE asaas_checkout_id=%s FOR UPDATE""",
-            (str(checkout_id),),
-        )
-        order = cur.fetchone()
-        if not order or Decimal(str(order["amount"])).quantize(Decimal("0.01")) != total:
-            log.error("Pedido não encontrado ou valor divergente para Checkout %s", checkout_id)
-            return
-        cur.execute(
-            """UPDATE orders SET status='approved', paid_at=COALESCE(paid_at,NOW())
-               WHERE external_reference=%s AND status <> 'approved'""",
-            (order["external_reference"],),
-        )
-    deliver(order["external_reference"])
+        cur.execute("""
+            SELECT *
+            FROM orders
+            WHERE external_reference = %s
+            FOR UPDATE
+        """, (reference,))
 
+        order = cur.fetchone()
+
+        if not order:
+            return False
+
+        if order["status"] == "approved":
+            return True
+
+        if order["status"] not in ("review", "awaiting_proof"):
+            return False
+
+        cur.execute("""
+            UPDATE orders
+            SET status = 'approved',
+                paid_at = COALESCE(paid_at, NOW())
+            WHERE external_reference = %s
+        """, (reference,))
+
+    deliver(reference)
+
+    send(
+        order["telegram_id"],
+        "✅ Seu pagamento foi confirmado!\n"
+        "Seus arquivos estão sendo enviados."
+    )
+
+    return True
+
+
+def reject_order(reference, admin_id):
+    if str(admin_id) != ADMIN_CHAT_ID:
+        return False
+
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE orders
+            SET status = 'rejected'
+            WHERE external_reference = %s
+              AND status = 'review'
+            RETURNING telegram_id
+        """, (reference,))
+
+        result = cur.fetchone()
+
+    if result:
+        send(
+            result["telegram_id"],
+            "❌ Seu comprovante não foi aprovado.\n"
+            "Entre em contato com o suporte."
+        )
+        return True
+
+    return False
+
+
+# ==========================================
+# PERGUNTA AUTOMATICA APOS 6 MINUTOS
+# ==========================================
+
+def process_payment_prompts():
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT external_reference, telegram_id
+            FROM orders
+            WHERE status = 'pending'
+              AND prompt_sent_at IS NULL
+              AND payment_prompt_at <= NOW()
+            ORDER BY payment_prompt_at
+            LIMIT 30
+        """)
+
+        orders = cur.fetchall()
+
+    for order in orders:
+        try:
+            keyboard = {
+                "inline_keyboard": [
+                    [{
+                        "text": "✅ Sim, já paguei",
+                        "callback_data": (
+                            "paid_yes:" + order["external_reference"]
+                        )
+                    }],
+                    [{
+                        "text": "❌ Ainda não paguei",
+                        "callback_data": (
+                            "paid_no:" + order["external_reference"]
+                        )
+                    }]
+                ]
+            }
+
+            send(
+                order["telegram_id"],
+                "💳 Você já realizou o pagamento?\n\n"
+                "Se já pagou, clique em SIM e envie "
+                "uma foto do comprovante.\n\n"
+                "Se ainda não pagou, clique em NÃO.",
+                keyboard
+            )
+
+            with db() as conn, conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE orders
+                    SET prompt_sent_at = NOW()
+                    WHERE external_reference = %s
+                      AND prompt_sent_at IS NULL
+                """, (order["external_reference"],))
+
+        except Exception:
+            log.exception("Erro ao enviar pergunta de pagamento.")
+
+
+def payment_worker():
+    while True:
+        try:
+            process_payment_prompts()
+        except Exception:
+            log.exception("Erro no monitor de pagamentos.")
+
+        time.sleep(10)
+
+
+# ==========================================
+# COMPROVANTE DE PAGAMENTO
+# ==========================================
+
+def receive_proof(message):
+    sender = message.get("from") or {}
+    telegram_id = sender.get("id")
+    chat_id = (message.get("chat") or {}).get("id")
+
+    if not telegram_id or not message.get("photo"):
+        return
+
+    order = get_last_order(telegram_id)
+
+    if not order or order["status"] != "awaiting_proof":
+        send(
+            chat_id,
+            "⚠️ Não encontrei um pedido aguardando comprovante."
+        )
+        return
+
+    photo_id = message["photo"][-1]["file_id"]
+
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE orders
+            SET proof_file_id = %s,
+                status = 'review'
+            WHERE external_reference = %s
+              AND status = 'awaiting_proof'
+        """, (photo_id, order["external_reference"]))
+
+    if not ADMIN_CHAT_ID:
+        log.error("ADMIN_CHAT_ID não configurado.")
+        send(chat_id, "Erro no atendimento. Tente novamente mais tarde.")
+        return
+
+    caption = (
+        "🔔 NOVO COMPROVANTE DE PAGAMENTO\n\n"
+        f"Cliente: {sender.get('first_name', 'Cliente')}\n"
+        f"Telegram ID: {telegram_id}\n"
+        f"Pedido: {order['external_reference']}\n"
+        "Valor: R$ 15,00\n\n"
+        "Confira o recebimento diretamente no Nubank."
+    )
+
+    keyboard = {
+        "inline_keyboard": [
+            [{
+                "text": "✅ APROVAR E ENTREGAR",
+                "callback_data": (
+                    "approve:" + order["external_reference"]
+                )
+            }],
+            [{
+                "text": "❌ REJEITAR",
+                "callback_data": (
+                    "reject:" + order["external_reference"]
+                )
+            }]
+        ]
+    }
+
+    tg("sendPhoto", {
+        "chat_id": ADMIN_CHAT_ID,
+        "photo": photo_id,
+        "caption": caption,
+        "reply_markup": keyboard
+    })
+
+    send(
+        chat_id,
+        "📩 Comprovante recebido!\n\n"
+        "Seu pagamento está em análise. "
+        "Assim que for confirmado, os arquivos serão enviados."
+    )
+
+
+# ==========================================
+# PROCESSAMENTO DAS MENSAGENS
+# ==========================================
 
 def handle_update(update):
+
     if "message" in update:
         msg = update["message"]
-        chat_id = (msg.get("chat") or {}).get("id")
+
         sender = msg.get("from") or {}
         telegram_id = sender.get("id")
-        text = (msg.get("text") or "").strip()
-        if not chat_id or not text:
+        chat_id = (msg.get("chat") or {}).get("id")
+
+        if not chat_id:
             return
+
+        if msg.get("photo"):
+            receive_proof(msg)
+            return
+
+        text = (msg.get("text") or "").strip()
+
+        if not text:
+            return
+
         cmd = text.split()[0].split("@")[0].lower()
+
         if cmd in ("/start", "/menu"):
             welcome(chat_id, sender.get("first_name", ""))
+
         elif cmd == "/pagamento":
             payment_status(chat_id, telegram_id)
+
         elif cmd in ("/minha_compra", "/download"):
-            with db() as conn, conn.cursor() as cur:
-                cur.execute(
-                    "SELECT external_reference,status FROM orders WHERE telegram_id=%s ORDER BY created_at DESC LIMIT 1",
-                    (telegram_id,)
-                )
-                order = cur.fetchone()
+            order = get_last_order(telegram_id)
+
             if not order:
-                send(chat_id, "Você ainda não tem uma compra registrada.")
-            elif order["status"] != "approved":
-                send(chat_id, "⏳ Pagamento ainda não aprovado. Os arquivos só serão liberados após a confirmação.")
-            else:
+                send(chat_id, "Você ainda não tem compras.")
+            elif order["status"] == "approved":
                 deliver(order["external_reference"])
-        elif cmd == "/publicar":
-            if ADMIN_CHAT_ID and str(telegram_id) == ADMIN_CHAT_ID:
-                link = "https://t.me/GTAMobileDownloadsBR_bot?start=comprar"
-                send(CHANNEL_CHAT_ID,
-                     "🎮 VORTEX GAMES — GTA 5 MOBILE\n\nPacote completo por R$ 15,00!",
-                     {"inline_keyboard": [[{"text": "🛒 Comprar agora", "url": link}]]})
-                send(chat_id, "✅ Publicação enviada.")
             else:
+                send(
+                    chat_id,
+                    "⏳ Sua compra ainda não foi aprovada. "
+                    "Aguarde a confirmação."
+                )
+
+        elif cmd == "/aprovar":
+            if not ADMIN_CHAT_ID or str(telegram_id) != ADMIN_CHAT_ID:
                 send(chat_id, "⛔ Comando exclusivo do administrador.")
+                return
+
+            parts = text.split(maxsplit=1)
+
+            if len(parts) != 2:
+                send(chat_id, "Use: /aprovar ID_DO_PEDIDO")
+                return
+
+            if approve_order(parts[1].strip(), telegram_id):
+                send(chat_id, "✅ Pedido aprovado e entrega processada.")
+            else:
+                send(chat_id, "❌ Pedido não encontrado ou não está aguardando análise.")
+
         elif cmd == "/suporte":
-            send(chat_id, "🆘 Envie sua dúvida nesta conversa para falar com o atendimento.")
+            send(chat_id, "🆘 Envie sua dúvida nesta conversa.")
+
         elif ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
-            user = sender.get("username", "")
-            send(ADMIN_CHAT_ID, f"🆘 Atendimento\nCliente: {sender.get('first_name','')}"
-                 f" @{user}\nTelegram ID: {telegram_id}\nMensagem: {text[:3000]}")
+            send(
+                ADMIN_CHAT_ID,
+                f"🆘 ATENDIMENTO\n"
+                f"Cliente: {sender.get('first_name', '')}\n"
+                f"Telegram ID: {telegram_id}\n"
+                f"Mensagem: {text[:3000]}"
+            )
             send(chat_id, "✅ Mensagem encaminhada ao atendimento.")
+
     elif "callback_query" in update:
         cb = update["callback_query"]
-        tg("answerCallbackQuery", {"callback_query_id": cb["id"]})
-        chat_id = (cb.get("message", {}).get("chat") or {}).get("id")
-        telegram_id = (cb.get("from") or {}).get("id")
-        action = cb.get("data")
+
+        tg("answerCallbackQuery", {
+            "callback_query_id": cb["id"]
+        })
+
+        sender = cb.get("from") or {}
+        telegram_id = sender.get("id")
+        chat_id = (
+            cb.get("message", {}).get("chat") or {}
+        ).get("id")
+
+        action = cb.get("data", "")
+
         if not chat_id or not telegram_id:
             return
+
         if action == "buy":
             try:
-                url, ref = create_payment(telegram_id, (cb.get("from") or {}).get("first_name", "Cliente"))
-                message = (f"🛒 Pedido {ref} criado.\nValor: R$ 15,00\n\n"
-                           "Abra o Checkout seguro do Asaas e escolha Pix ou cartão de crédito. "
-                           "A entrega acontece somente depois da confirmação oficial do pagamento.")
-                keyboard = {"inline_keyboard": [[{"text": "💳 Pagar R$ 15,00 — Pix ou Cartão", "url": url}]]}
-                send(chat_id, message, keyboard)
+                reference = create_payment(telegram_id)
+
+                keyboard = {
+                    "inline_keyboard": [[{
+                        "text": "💳 PAGAR R$ 15,00 VIA PIX",
+                        "url": PAYMENT_URL
+                    }]]
+                }
+
+                send(
+                    chat_id,
+                    f"🛒 Pedido criado!\n\n"
+                    f"Pedido: {reference}\n"
+                    "Produto: Pacote GTA 5 Mobile\n"
+                    "Valor: R$ 15,00\n\n"
+                    "Clique abaixo para realizar o pagamento.\n\n"
+                    "Após pagar, aguarde a pergunta automática "
+                    "do bot para enviar o comprovante.\n\n"
+                    "⚠️ O envio do comprovante não libera "
+                    "automaticamente os arquivos.",
+                    keyboard
+                )
+
             except Exception:
-                log.exception("Falha ao criar pagamento")
-                send(chat_id, "Não consegui gerar o pagamento. Tente novamente em alguns minutos.")
+                log.exception("Erro ao criar pedido.")
+                send(chat_id, "Não foi possível criar seu pedido.")
+
         elif action == "payment":
             payment_status(chat_id, telegram_id)
+
         elif action == "download":
-            with db() as conn, conn.cursor() as cur:
-                cur.execute("SELECT external_reference,status FROM orders WHERE telegram_id=%s ORDER BY created_at DESC LIMIT 1", (telegram_id,))
-                order = cur.fetchone()
+            order = get_last_order(telegram_id)
+
             if order and order["status"] == "approved":
                 deliver(order["external_reference"])
             else:
-                send(chat_id, "⏳ Não há pagamento aprovado para liberar os arquivos.")
+                send(chat_id, "⏳ Não há pagamento aprovado.")
+
         elif action == "support":
-            send(chat_id, "🆘 Escreva sua dúvida nesta conversa.")
-
-
-@app.get("/")
-def home():
-    return "VORTEX GAMES online", 200
-
-
-@app.get("/health")
-def health():
-    return jsonify({"ok": True}), 200
-
-
-# O Telegram atualmente chama /telegram-webhook.
-# Mantemos também /webhook/telegram para compatibilidade.
-@app.post("/telegram-webhook")
-@app.post("/webhook/telegram")
-def telegram_webhook():
-    if TELEGRAM_WEBHOOK_SECRET:
-        supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not hmac.compare_digest(supplied, TELEGRAM_WEBHOOK_SECRET):
-            return jsonify({"ok": False}), 403
-    update = request.get_json(silent=True) or {}
-    try:
-        handle_update(update)
-    except Exception:
-        log.exception("Erro ao processar atualização do Telegram")
-        return jsonify({"ok": False}), 500
-    return jsonify({"ok": True})
-
-
-@app.post("/webhook/asaasWebhook")
-@app.post("/webhook/asaas")
-def asaas_webhook():
-    if not ASAAS_WEBHOOK_TOKEN:
-        log.error("ASAAS_WEBHOOK_TOKEN não configurado; webhook recusado.")
-        return jsonify({"ok": False}), 503
-    supplied = request.headers.get("asaas-access-token", "")
-    if not hmac.compare_digest(supplied, ASAAS_WEBHOOK_TOKEN):
-        return jsonify({"ok": False, "error": "unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
-    if body.get("event") != "CHECKOUT_PAID":
-        return jsonify({"ok": True, "ignored": True}), 200
-    checkout = body.get("checkout") or {}
-    try:
-        process_asaas_checkout(checkout)
-    except Exception:
-        log.exception("Erro ao processar notificação do Checkout Asaas")
-        return jsonify({"ok": False}), 500
-    return jsonify({"ok": True}), 200
-
-
-@app.get("/pagamento/sucesso")
-def payment_success():
-    return "Pagamento recebido. A confirmação oficial será feita pelo Asaas; volte ao Telegram para receber os arquivos.", 200
-
-
-@app.get("/pagamento/erro")
-def payment_error():
-    return "Pagamento não concluído. Volte ao Telegram e tente novamente.", 200
-
-
-@app.get("/pagamento/pendente")
-def payment_pending():
-    return "Pagamento pendente. Os arquivos serão enviados após a aprovação.", 200
-
-
-# Inicializa banco ao iniciar o serviço.
-try:
-    init_db()
-except Exception:
-    log.exception("Não foi possível inicializar o banco de dados na inicialização.")
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
-
+            send(chat
