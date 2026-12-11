@@ -1,4 +1,3 @@
-
 import os
 import time
 import uuid
@@ -6,6 +5,7 @@ import hmac
 import logging
 import threading
 from decimal import Decimal
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import requests
 import psycopg2
@@ -20,16 +20,21 @@ logging.basicConfig(
 )
 log = logging.getLogger("vortex-games")
 
-# ==========================================
-# CONFIGURACOES
-# ==========================================
+# =========================================================
+# CONFIGURACAO
+# =========================================================
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-TELEGRAM_WEBHOOK_SECRET = os.getenv(
-    "TELEGRAM_WEBHOOK_SECRET", ""
-).strip()
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()
+
+# No Render, RENDER_EXTERNAL_URL costuma ser preenchida automaticamente.
+PUBLIC_URL = (
+    os.getenv("PUBLIC_URL", "").strip()
+    or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+).rstrip("/")
 
 TELEGRAM_API = (
     f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
@@ -40,18 +45,16 @@ PAYMENT_URL = (
     "https://nubank.com.br/cobrar/dwgc/"
     "6b1b9a6e-842a-4077-8cb9-9957758ae15a"
 )
-
 CHANNEL_URL = os.getenv(
-    "CHANNEL_URL",
-    "https://t.me/GTA5MobileDownloads"
+    "CHANNEL_URL", "https://t.me/GTA5MobileDownloads"
 ).strip()
-
-STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()
 
 PRODUCT_NAME = "Pacote GTA 5 Mobile"
 PRODUCT_PRICE = Decimal("15.00")
 PAYMENT_DELAY = 360
 
+# Configure estes IDs nas variaveis do Render com os IDs reais
+# das mensagens armazenadas no canal/grupo privado de arquivos.
 DELIVERIES = [
     ("GTA 5 Mobile Completo", "GTA_FULL_MESSAGE_ID", "delivered_full", "7"),
     ("GTA 5 Mobile Lite", "GTA_LITE_MESSAGE_ID", "delivered_lite", "8"),
@@ -59,20 +62,48 @@ DELIVERIES = [
     ("Vídeo de instalação", "INSTALL_VIDEO_MESSAGE_ID", "delivered_video", "10"),
 ]
 
+HTTP = requests.Session()
+DB_LOCK = threading.Lock()
+WORKER_STARTED = False
 
-# ==========================================
+
+# =========================================================
 # BANCO DE DADOS
-# ==========================================
+# =========================================================
+
+def normalize_database_url(value):
+    """Remove channel_binding da query string; SSL continua exigido abaixo."""
+    if not value:
+        return value
+
+    try:
+        parts = urlsplit(value)
+        query = [
+            (key, val)
+            for key, val in parse_qsl(parts.query, keep_blank_values=True)
+            if key.lower() != "channel_binding"
+        ]
+        return urlunsplit((
+            parts.scheme,
+            parts.netloc,
+            parts.path,
+            urlencode(query),
+            parts.fragment,
+        ))
+    except Exception:
+        # Se nao for uma URL parseavel, deixa o driver reportar o erro original.
+        return value
+
 
 def db():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL não configurada.")
 
     return psycopg2.connect(
-        DATABASE_URL,
+        normalize_database_url(DATABASE_URL),
         connect_timeout=15,
         sslmode="require",
-        cursor_factory=RealDictCursor
+        cursor_factory=RealDictCursor,
     )
 
 
@@ -131,21 +162,24 @@ def init_db():
     log.info("Banco de dados pronto.")
 
 
-# ==========================================
+# =========================================================
 # TELEGRAM
-# ==========================================
+# =========================================================
 
 def tg(method, payload=None):
     if not TELEGRAM_API:
         raise RuntimeError("TELEGRAM_TOKEN não configurado.")
 
-    response = requests.post(
+    response = HTTP.post(
         f"{TELEGRAM_API}/{method}",
         json=payload or {},
-        timeout=25
+        timeout=25,
     )
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"Telegram retornou resposta inválida: HTTP {response.status_code}")
 
     if not response.ok or not data.get("ok"):
         raise RuntimeError(data.get("description", response.text))
@@ -157,21 +191,17 @@ def send(chat_id, message, keyboard=None):
     payload = {
         "chat_id": chat_id,
         "text": message,
-        "disable_web_page_preview": True
+        "disable_web_page_preview": True,
     }
-
     if keyboard:
         payload["reply_markup"] = keyboard
-
     return tg("sendMessage", payload)
 
 
 def answer_callback(callback_id, message=None):
     payload = {"callback_query_id": callback_id}
-
     if message:
         payload["text"] = message
-
     try:
         tg("answerCallbackQuery", payload)
     except Exception:
@@ -185,14 +215,13 @@ def menu():
             [{"text": "💳 Consultar pagamento", "callback_data": "payment"}],
             [{"text": "📥 Meus downloads", "callback_data": "download"}],
             [{"text": "🆘 Atendimento", "callback_data": "support"}],
-            [{"text": "📢 Nosso canal", "url": CHANNEL_URL}]
+            [{"text": "📢 Nosso canal", "url": CHANNEL_URL}],
         ]
     }
 
 
 def welcome(chat_id, name=""):
     greeting = f"Olá, {name}! 👋\n\n" if name else "Olá! 👋\n\n"
-
     send(
         chat_id,
         greeting
@@ -204,13 +233,13 @@ def welcome(chat_id, name=""):
         + "• Arquivo extra\n"
         + "• Vídeo de instalação\n\n"
         + "A entrega acontece somente após a confirmação manual do pagamento.",
-        menu()
+        menu(),
     )
 
 
-# ==========================================
+# =========================================================
 # PEDIDOS
-# ==========================================
+# =========================================================
 
 def create_order(telegram_id):
     reference = "vortex_" + uuid.uuid4().hex[:16]
@@ -219,25 +248,14 @@ def create_order(telegram_id):
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO orders (
-                    external_reference,
-                    telegram_id,
-                    product,
-                    amount,
-                    status,
-                    payment_url,
-                    payment_prompt_at
+                    external_reference, telegram_id, product, amount,
+                    status, payment_url, payment_prompt_at
                 )
-                VALUES (
-                    %s, %s, %s, %s, 'pending', %s,
-                    NOW() + (%s * INTERVAL '1 second')
-                )
+                VALUES (%s, %s, %s, %s, 'pending', %s,
+                        NOW() + (%s * INTERVAL '1 second'))
             """, (
-                reference,
-                telegram_id,
-                PRODUCT_NAME,
-                PRODUCT_PRICE,
-                PAYMENT_URL,
-                PAYMENT_DELAY
+                reference, telegram_id, PRODUCT_NAME, PRODUCT_PRICE,
+                PAYMENT_URL, PAYMENT_DELAY,
             ))
 
     return reference
@@ -253,25 +271,18 @@ def get_last_order(telegram_id):
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1
             """, (telegram_id,))
-
             return cur.fetchone()
 
 
 def get_order(reference):
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT *
-                FROM orders
-                WHERE external_reference = %s
-            """, (reference,))
-
+            cur.execute(
+                "SELECT * FROM orders WHERE external_reference = %s",
+                (reference,),
+            )
             return cur.fetchone()
 
-
-# ==========================================
-# CONSULTAR PAGAMENTO
-# ==========================================
 
 def payment_status(chat_id, telegram_id):
     order = get_last_order(telegram_id)
@@ -283,28 +294,25 @@ def payment_status(chat_id, telegram_id):
     status = order["status"]
 
     if status == "approved":
-        send(chat_id, "✅ Pagamento aprovado! Use Meus downloads.")
-
+        send(chat_id, "✅ Pagamento aprovado! Use Meus downloads.", menu())
     elif status == "awaiting_proof":
-        send(chat_id, "📸 Estou aguardando a foto do comprovante.")
-
+        send(chat_id, "📸 Estou aguardando a foto do comprovante.", menu())
     elif status == "review":
-        send(chat_id, "🔎 Seu comprovante está em análise.")
-
+        send(chat_id, "🔎 Seu comprovante está em análise.", menu())
     elif status == "rejected":
-        send(chat_id, "❌ Seu comprovante não foi aprovado. Entre em contato com o suporte.")
-
+        send(chat_id, "❌ Seu comprovante não foi aprovado. Entre em contato com o suporte.", menu())
     else:
         send(
             chat_id,
             "⏳ Seu pedido está aguardando pagamento.\n\n"
-            f"Link para pagar:\n{order['payment_url'] or PAYMENT_URL}"
+            f"Link para pagar:\n{order['payment_url'] or PAYMENT_URL}",
+            menu(),
         )
 
 
-# ==========================================
-# ENTREGA DOS ARQUIVOS
-# ==========================================
+# =========================================================
+# ENTREGA
+# =========================================================
 
 def deliver(reference):
     if not STORAGE_CHAT_ID:
@@ -312,6 +320,8 @@ def deliver(reference):
 
     sent_any = False
 
+    # A transacao mantem os flags consistentes. Telegram nao oferece
+    # transacao atomica; se uma copia falhar, a funcao pode ser tentada novamente.
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -320,29 +330,29 @@ def deliver(reference):
                 WHERE external_reference = %s
                 FOR UPDATE
             """, (reference,))
-
             order = cur.fetchone()
 
             if not order or order["status"] != "approved":
                 return False
 
-            for label, env_name, flag, default_id in DELIVERIES:
+            for _label, env_name, flag, default_id in DELIVERIES:
                 if order[flag]:
                     continue
 
-                message_id = os.getenv(env_name, default_id).strip()
+                raw_id = os.getenv(env_name, default_id).strip()
+                if not raw_id:
+                    raise RuntimeError(f"Configure {env_name} no Render.")
 
                 tg("copyMessage", {
                     "chat_id": order["telegram_id"],
                     "from_chat_id": STORAGE_CHAT_ID,
-                    "message_id": int(message_id)
+                    "message_id": int(raw_id),
                 })
 
                 cur.execute(
                     f"UPDATE orders SET {flag} = TRUE WHERE external_reference = %s",
-                    (reference,)
+                    (reference,),
                 )
-
                 sent_any = True
 
             cur.execute("""
@@ -360,15 +370,14 @@ def deliver(reference):
             order["telegram_id"],
             "✅ Pagamento aprovado!\n\n"
             "Seu pacote VORTEX GAMES foi enviado acima.\n"
-            "Obrigado pela compra! 🎮"
+            "Obrigado pela compra! 🎮",
         )
-
     return True
 
 
-# ==========================================
+# =========================================================
 # ADMINISTRADOR
-# ==========================================
+# =========================================================
 
 def is_admin(user_id):
     return bool(ADMIN_CHAT_ID) and str(user_id) == ADMIN_CHAT_ID
@@ -387,17 +396,11 @@ def approve_order(reference, admin_id):
                 WHERE external_reference = %s
                   AND status = 'review'
             """, (reference,))
-
             changed = cur.rowcount
 
-    if changed:
-        return deliver(reference)
-
     order = get_order(reference)
-
-    if order and order["status"] == "approved":
+    if changed or (order and order["status"] == "approved"):
         return deliver(reference)
-
     return False
 
 
@@ -414,23 +417,20 @@ def reject_order(reference, admin_id):
                   AND status = 'review'
                 RETURNING telegram_id
             """, (reference,))
-
             result = cur.fetchone()
 
     if result:
         send(
             result["telegram_id"],
-            "❌ Seu comprovante não foi aprovado.\n"
-            "Entre em contato com o suporte."
+            "❌ Seu comprovante não foi aprovado.\nEntre em contato com o suporte.",
         )
         return True
-
     return False
 
 
-# ==========================================
-# RECEBER COMPROVANTE
-# ==========================================
+# =========================================================
+# COMPROVANTE
+# =========================================================
 
 def receive_proof(message):
     sender = message.get("from") or {}
@@ -442,7 +442,6 @@ def receive_proof(message):
         return
 
     order = get_last_order(telegram_id)
-
     if not order:
         send(chat_id, "⚠️ Não encontrei um pedido aguardando comprovante.")
         return
@@ -462,6 +461,23 @@ def receive_proof(message):
     photo_id = photos[-1]["file_id"]
     reference = order["external_reference"]
 
+    # Atualiza primeiro para evitar que o mesmo comprovante seja processado
+    # duas vezes. Se o aviso ao administrador falhar, o log permite identificar.
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE orders
+                SET proof_file_id = %s, status = 'review'
+                WHERE external_reference = %s
+                  AND telegram_id = %s
+                  AND status = 'awaiting_proof'
+            """, (photo_id, reference, telegram_id))
+            changed = cur.rowcount
+
+    if not changed:
+        send(chat_id, "Seu comprovante já está sendo processado.")
+        return
+
     caption = (
         "🔔 NOVO COMPROVANTE DE PAGAMENTO\n\n"
         f"Cliente: {sender.get('first_name', 'Cliente')}\n"
@@ -471,48 +487,38 @@ def receive_proof(message):
         "Confira o recebimento diretamente no Nubank. "
         "A foto não confirma o pagamento."
     )
-
     keyboard = {
         "inline_keyboard": [
             [{"text": "✅ APROVAR E ENTREGAR", "callback_data": "approve:" + reference}],
-            [{"text": "❌ REJEITAR", "callback_data": "reject:" + reference}]
+            [{"text": "❌ REJEITAR", "callback_data": "reject:" + reference}],
         ]
     }
 
-    tg("sendPhoto", {
-        "chat_id": ADMIN_CHAT_ID,
-        "photo": photo_id,
-        "caption": caption,
-        "reply_markup": keyboard
-    })
-
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE orders
-                SET proof_file_id = %s,
-                    status = 'review'
-                WHERE external_reference = %s
-                  AND telegram_id = %s
-                  AND status = 'awaiting_proof'
-            """, (photo_id, reference, telegram_id))
-
-            changed = cur.rowcount
-
-    if changed:
+    try:
+        tg("sendPhoto", {
+            "chat_id": ADMIN_CHAT_ID,
+            "photo": photo_id,
+            "caption": caption,
+            "reply_markup": keyboard,
+        })
         send(
             chat_id,
             "📩 Comprovante recebido!\n\n"
             "Seu pagamento está em análise. "
-            "Os arquivos só serão enviados depois da confirmação."
+            "Os arquivos só serão enviados depois da confirmação.",
         )
-    else:
-        send(chat_id, "Seu comprovante já está sendo processado.")
+    except Exception:
+        log.exception("Falha ao encaminhar comprovante ao administrador.")
+        send(
+            chat_id,
+            "Recebi seu comprovante, mas houve uma falha ao avisar o atendimento. "
+            "Tente novamente mais tarde.",
+        )
 
 
-# ==========================================
+# =========================================================
 # LEMBRETE AUTOMATICO
-# ==========================================
+# =========================================================
 
 def process_payment_prompts():
     with db() as conn:
@@ -526,16 +532,14 @@ def process_payment_prompts():
                 ORDER BY payment_prompt_at
                 LIMIT 30
             """)
-
             orders = cur.fetchall()
 
     for order in orders:
         reference = order["external_reference"]
-
         keyboard = {
             "inline_keyboard": [
                 [{"text": "✅ Sim, já paguei", "callback_data": "paid_yes:" + reference}],
-                [{"text": "❌ Ainda não paguei", "callback_data": "paid_no:" + reference}]
+                [{"text": "❌ Ainda não paguei", "callback_data": "paid_no:" + reference}],
             ]
         }
 
@@ -545,9 +549,8 @@ def process_payment_prompts():
                 "💳 Você já realizou o pagamento?\n\n"
                 "Se já pagou, toque em SIM e envie uma foto do comprovante.\n"
                 "Se ainda não pagou, toque em NÃO.",
-                keyboard
+                keyboard,
             )
-
             with db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""
@@ -555,8 +558,8 @@ def process_payment_prompts():
                         SET prompt_sent_at = NOW()
                         WHERE external_reference = %s
                           AND prompt_sent_at IS NULL
+                          AND status = 'pending'
                     """, (reference,))
-
         except Exception:
             log.exception("Erro ao enviar pergunta de pagamento.")
 
@@ -567,13 +570,12 @@ def payment_worker():
             process_payment_prompts()
         except Exception:
             log.exception("Erro no monitor de pagamentos.")
-
         time.sleep(10)
 
 
-# ==========================================
-# CALLBACKS
-# ==========================================
+# =========================================================
+# CALLBACKS DOS BOTOES
+# =========================================================
 
 def handle_callback(callback):
     callback_id = callback.get("id")
@@ -583,16 +585,18 @@ def handle_callback(callback):
     action = callback.get("data", "")
 
     try:
+        if not telegram_id or not chat_id:
+            answer_callback(callback_id, "Não foi possível identificar a conversa.")
+            return
+
         if action == "buy":
             reference = create_order(telegram_id)
-
             keyboard = {
                 "inline_keyboard": [[{
                     "text": "💳 PAGAR R$ 15,00 VIA PIX",
-                    "url": PAYMENT_URL
+                    "url": PAYMENT_URL,
                 }]]
             }
-
             send(
                 chat_id,
                 "🛒 Pedido criado!\n\n"
@@ -602,9 +606,8 @@ def handle_callback(callback):
                 "Clique abaixo para realizar o pagamento.\n\n"
                 "Após seis minutos, vou perguntar se você já pagou.\n\n"
                 "⚠️ A entrega depende da aprovação manual.",
-                keyboard
+                keyboard,
             )
-
             answer_callback(callback_id, "Pedido criado.")
             return
 
@@ -615,301 +618,12 @@ def handle_callback(callback):
 
         if action == "download":
             order = get_last_order(telegram_id)
-
             if order and order["status"] == "approved":
                 deliver(order["external_reference"])
             else:
-                send(chat_id, "⏳ Ainda não há pagamento aprovado.")
-
+                send(chat_id, "⏳ Ainda não há pagamento aprovado.", menu())
             answer_callback(callback_id)
             return
 
         if action == "support":
-            send(chat_id, "🆘 Envie sua dúvida nesta conversa.")
-            answer_callback(callback_id)
-            return
-
-        if action.startswith("paid_yes:"):
-            reference = action.split(":", 1)[1]
-
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE orders
-                        SET status = 'awaiting_proof',
-                            payment_response = 'yes'
-                        WHERE external_reference = %s
-                          AND telegram_id = %s
-                          AND status = 'pending'
-                    """, (reference, telegram_id))
-
-                    changed = cur.rowcount
-
-            if changed:
-                send(chat_id, "📸 Agora envie a foto do comprovante nesta conversa.")
-                answer_callback(callback_id, "Envie a foto do comprovante.")
-            else:
-                send(chat_id, "Não encontrei um pedido pendente para essa confirmação.")
-                answer_callback(callback_id, "Pedido não está pendente.")
-
-            return
-
-        if action.startswith("paid_no:"):
-            reference = action.split(":", 1)[1]
-
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE orders
-                        SET payment_response = 'no'
-                        WHERE external_reference = %s
-                          AND telegram_id = %s
-                          AND status = 'pending'
-                    """, (reference, telegram_id))
-
-            send(
-                chat_id,
-                "Tudo bem! Quando quiser pagar, use o botão Comprar."
-            )
-
-            answer_callback(callback_id, "Resposta registrada.")
-            return
-
-        if action.startswith("approve:"):
-            if not is_admin(telegram_id):
-                answer_callback(callback_id, "Ação exclusiva do administrador.")
-                return
-
-            reference = action.split(":", 1)[1]
-
-            if approve_order(reference, telegram_id):
-                answer_callback(callback_id, "Pedido aprovado e entrega processada.")
-                send(chat_id, "✅ Pedido aprovado.")
-            else:
-                answer_callback(callback_id, "Pedido não encontrado ou não está em análise.")
-
-            return
-
-        if action.startswith("reject:"):
-            if not is_admin(telegram_id):
-                answer_callback(callback_id, "Ação exclusiva do administrador.")
-                return
-
-            reference = action.split(":", 1)[1]
-
-            if reject_order(reference, telegram_id):
-                answer_callback(callback_id, "Comprovante rejeitado.")
-                send(chat_id, "❌ Comprovante rejeitado.")
-            else:
-                answer_callback(callback_id, "Pedido não encontrado ou não está em análise.")
-
-            return
-
-        answer_callback(callback_id, "Opção não reconhecida.")
-
-    except Exception:
-        log.exception("Erro ao processar botão.")
-        answer_callback(callback_id, "Ocorreu um erro. Tente novamente.")
-
-
-# ==========================================
-# MENSAGENS
-# ==========================================
-
-def handle_message(message):
-    sender = message.get("from") or {}
-    telegram_id = sender.get("id")
-    chat_id = (message.get("chat") or {}).get("id")
-
-    if not chat_id:
-        return
-
-    if message.get("photo"):
-        receive_proof(message)
-        return
-
-    text_value = (message.get("text") or "").strip()
-
-    if not text_value:
-        return
-
-    command = text_value.split()[0].split("@")[0].lower()
-
-    if command in ("/start", "/menu"):
-        welcome(chat_id, sender.get("first_name", ""))
-
-    elif command in ("/pagamento", "/status"):
-        payment_status(chat_id, telegram_id)
-
-    elif command in ("/minha_compra", "/download"):
-        order = get_last_order(telegram_id)
-
-        if not order:
-            send(chat_id, "Você ainda não tem compras.")
-
-        elif order["status"] == "approved":
-            deliver(order["external_reference"])
-
-        else:
-            send(chat_id, "⏳ Sua compra ainda não foi aprovada.")
-
-    elif command == "/suporte":
-        send(chat_id, "🆘 Envie sua dúvida nesta conversa.")
-
-    elif command == "/aprovar":
-        if not is_admin(telegram_id):
-            send(chat_id, "⛔ Comando exclusivo do administrador.")
-            return
-
-        parts = text_value.split(maxsplit=1)
-
-        if len(parts) != 2:
-            send(chat_id, "Use: /aprovar ID_DO_PEDIDO")
-
-        elif approve_order(parts[1].strip(), telegram_id):
-            send(chat_id, "✅ Pedido aprovado e entrega processada.")
-
-        else:
-            send(chat_id, "❌ Pedido não encontrado ou não está aguardando análise.")
-
-    elif command == "/rejeitar":
-        if not is_admin(telegram_id):
-            send(chat_id, "⛔ Comando exclusivo do administrador.")
-            return
-
-        parts = text_value.split(maxsplit=1)
-
-        if len(parts) != 2:
-            send(chat_id, "Use: /rejeitar ID_DO_PEDIDO")
-
-        elif reject_order(parts[1].strip(), telegram_id):
-            send(chat_id, "❌ Comprovante rejeitado.")
-
-        else:
-            send(chat_id, "Pedido não encontrado ou não está aguardando análise.")
-
-    elif ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
-        send(
-            ADMIN_CHAT_ID,
-            "🆘 ATENDIMENTO\n"
-            f"Cliente: {sender.get('first_name', '')}\n"
-            f"Telegram ID: {telegram_id}\n"
-            f"Mensagem: {text_value[:2500]}"
-        )
-
-        send(chat_id, "✅ Mensagem encaminhada ao atendimento.")
-
-
-def handle_update(update):
-    if "message" in update:
-        handle_message(update["message"])
-
-    elif "callback_query" in update:
-        handle_callback(update["callback_query"])
-
-
-# ==========================================
-# WEBHOOK
-# ==========================================
-
-@app.get("/")
-def home():
-    return "VORTEX GAMES bot online", 200
-
-
-@app.get("/health")
-def health():
-    try:
-        with db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-
-        return jsonify(status="ok", database="connected"), 200
-
-    except Exception as exc:
-        log.exception("Health check falhou.")
-        return jsonify(status="error", detail=str(exc)), 503
-
-
-@app.post("/telegram-webhook")
-@app.post("/webhook/telegram")
-def telegram_webhook():
-    if TELEGRAM_WEBHOOK_SECRET:
-        received_secret = request.headers.get(
-            "X-Telegram-Bot-Api-Secret-Token", ""
-        )
-
-        if not hmac.compare_digest(
-            received_secret,
-            TELEGRAM_WEBHOOK_SECRET
-        ):
-            return jsonify(ok=False, error="unauthorized"), 401
-
-    update = request.get_json(silent=True)
-
-    if not isinstance(update, dict):
-        return jsonify(ok=False, error="invalid update"), 400
-
-    update_id = update.get("update_id")
-
-    try:
-        if update_id is not None:
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO processed_updates (update_id)
-                        VALUES (%s)
-                        ON CONFLICT DO NOTHING
-                    """, (int(update_id),))
-
-                    is_new = cur.rowcount == 1
-
-            if not is_new:
-                return jsonify(ok=True, duplicate=True), 200
-
-        handle_update(update)
-
-        return jsonify(ok=True), 200
-
-    except Exception:
-        log.exception("Falha ao processar atualização.")
-
-        if update_id is not None:
-            try:
-                with db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "DELETE FROM processed_updates WHERE update_id = %s",
-                            (int(update_id),)
-                        )
-            except Exception:
-                log.exception("Erro ao liberar atualização para nova tentativa.")
-
-        return jsonify(ok=False), 500
-
-
-# ==========================================
-# INICIALIZACAO
-# ==========================================
-
-try:
-    init_db()
-except Exception:
-    log.exception("Falha ao inicializar banco de dados.")
-
-def start_worker():
-    if not DATABASE_URL or not TELEGRAM_TOKEN:
-        log.warning("Worker não iniciado: configure DATABASE_URL e TELEGRAM_TOKEN.")
-        return
-
-    thread = threading.Thread(
-        target=payment_worker,
-        name="payment-reminder-worker",
-        daemon=True
-    )
-    thread.start()
-
-
-start_worker()
-
+            send(chat_id, "🆘 Envie sua dúvida nesta conv
