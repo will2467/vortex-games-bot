@@ -1,0 +1,415 @@
+
+import os
+import uuid
+import logging
+from decimal import Decimal
+
+import requests
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("vortex-mobile")
+
+# CONFIGURAÇÕES
+TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+ADMIN_ID = os.getenv("ADMIN_CHAT_ID", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+PAYMENT_URL = os.getenv("NUBANK_PAYMENT_URL", "")
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "")
+
+FILES = [
+    ("GTA Mobile Completo", "GTA_FULL_MESSAGE_ID"),
+    ("GTA Mobile Lite", "GTA_LITE_MESSAGE_ID"),
+    ("Arquivo extra", "EXTRA_FILE_MESSAGE_ID"),
+    ("Vídeo de instalação", "INSTALL_VIDEO_MESSAGE_ID"),
+]
+
+PRICE = Decimal("15.00")
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+
+def db():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL não configurado")
+    return psycopg2.connect(DATABASE_URL, sslmode="require")
+
+
+def init_db():
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS orders (
+                    id TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    username TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+        conn.commit()
+
+
+def telegram(method, payload):
+    if not TOKEN:
+        raise RuntimeError("TELEGRAM_TOKEN não configurado")
+
+    response = requests.post(
+        f"{API}/{method}",
+        json=payload,
+        timeout=30
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(str(result))
+
+    return result.get("result")
+
+
+def send_message(chat_id, text, keyboard=None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML"
+    }
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    return telegram("sendMessage", payload)
+
+
+def answer_callback(callback_id, text):
+    telegram("answerCallbackQuery", {
+        "callback_query_id": callback_id,
+        "text": text
+    })
+
+
+def get_order(order_id):
+    with db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM orders WHERE id = %s",
+                (order_id,)
+            )
+            return cur.fetchone()
+
+
+def create_order(user):
+    order_id = uuid.uuid4().hex[:12]
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO orders (id, user_id, username, status)
+                VALUES (%s, %s, %s, 'pending')
+            """, (
+                order_id,
+                user["id"],
+                user.get("username")
+            ))
+        conn.commit()
+    return order_id
+
+
+def show_start(chat_id):
+    keyboard = [[
+        {"text": "🛒 Comprar pacote — R$ 15,00",
+         "callback_data": "buy"}
+    ]]
+    send_message(
+        chat_id,
+        "🎮 <b>VORTEX MOBILE</b>\n\n"
+        "Adquira o pacote GTA Mobile por R$ 15,00.\n\n"
+        "O pacote contém:\n"
+        "1. GTA Mobile Completo\n"
+        "2. GTA Mobile Lite\n"
+        "3. Arquivo extra\n"
+        "4. Vídeo de instalação\n\n"
+        "Clique abaixo para iniciar sua compra.",
+        keyboard
+    )
+
+
+def send_payment(chat_id, order_id):
+    keyboard = [
+        [{"text": "💳 Pagar pelo Nubank", "url": PAYMENT_URL}],
+        [{"text": "✅ Já fiz o pagamento",
+          "callback_data": f"paid:{order_id}"}]
+    ]
+    send_message(
+        chat_id,
+        f"🧾 <b>Pedido #{order_id}</b>\n\n"
+        "Valor: <b>R$ 15,00</b>\n\n"
+        "1. Abra o link do Nubank.\n"
+        "2. Faça o pagamento.\n"
+        "3. Volte aqui e toque em “Já fiz o pagamento”.\n"
+        "4. Envie uma foto do comprovante.\n\n"
+        "A liberação acontece somente após a conferência manual.",
+        keyboard
+    )
+
+
+def send_proof_to_admin(message, order_id):
+    user = message["from"]
+    chat_id = message["chat"]["id"]
+    caption = (
+        f"📥 <b>COMPROVANTE RECEBIDO</b>\n"
+        f"Pedido: #{order_id}\n"
+        f"Cliente ID: <code>{user['id']}</code>\n"
+        f"Usuário: @{user.get('username', 'sem_username')}\n\n"
+        "Confira o recebimento diretamente no Nubank."
+    )
+
+    telegram("copyMessage", {
+        "chat_id": ADMIN_ID,
+        "from_chat_id": chat_id,
+        "message_id": message["message_id"]
+    })
+
+    order = get_order(order_id)
+    if not order or order["user_id"] != user["id"]:
+        return
+
+    send_message(
+        ADMIN_ID,
+        caption,
+        [[
+            {"text": "✅ Aprovar e entregar",
+             "callback_data": f"approve:{order_id}"},
+            {"text": "❌ Rejeitar",
+             "callback_data": f"reject:{order_id}"}
+        ]]
+    )
+
+    send_message(
+        chat_id,
+        "📨 Comprovante enviado para análise.\n"
+        "Aguarde a conferência do administrador."
+    )
+
+
+def deliver_files(order):
+    user_id = order["user_id"]
+
+    for title, env_name in FILES:
+        message_id = os.getenv(env_name)
+        if not message_id:
+            raise RuntimeError(f"Falta configurar {env_name}")
+
+        telegram("copyMessage", {
+            "chat_id": user_id,
+            "from_chat_id": STORAGE_CHAT_ID,
+            "message_id": int(message_id)
+        })
+
+    send_message(
+        user_id,
+        "🎉 <b>Pagamento aprovado!</b>\n\n"
+        "Seu pacote VORTEX MOBILE foi entregue.\n"
+        "Obrigado pela compra!"
+    )
+
+
+def handle_callback(callback):
+    data = callback.get("data", "")
+    user_id = callback["from"]["id"]
+    chat_id = callback["message"]["chat"]["id"]
+    callback_id = callback["id"]
+
+    if data == "buy":
+        order_id = create_order(callback["from"])
+        answer_callback(callback_id, "Pedido criado!")
+        send_payment(chat_id, order_id)
+        return
+
+    if data.startswith("paid:"):
+        order_id = data.split(":", 1)[1]
+        order = get_order(order_id)
+
+        if not order or order["user_id"] != user_id:
+            answer_callback(callback_id, "Pedido não encontrado.")
+            return
+
+        answer_callback(callback_id, "Envie uma foto do comprovante.")
+        send_message(
+            chat_id,
+            "📷 Agora envie uma foto do comprovante de pagamento."
+        )
+        return
+
+    if data.startswith("approve:") or data.startswith("reject:"):
+        if str(user_id) != str(ADMIN_ID):
+            answer_callback(callback_id, "Ação não autorizada.")
+            return
+
+        action, order_id = data.split(":", 1)
+        order = get_order(order_id)
+
+        if not order:
+            answer_callback(callback_id, "Pedido não encontrado.")
+            return
+
+        if action == "reject":
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE orders SET status='rejected' "
+                        "WHERE id=%s AND status='pending'",
+                        (order_id,)
+                    )
+                conn.commit()
+
+            send_message(
+                order["user_id"],
+                "❌ Seu pagamento não foi aprovado. "
+                "Entre em contato com o administrador."
+            )
+            answer_callback(callback_id, "Pedido rejeitado.")
+            return
+
+        if order["status"] == "approved":
+            answer_callback(callback_id, "Pedido já aprovado.")
+            return
+
+        if order["status"] not in ("pending", "delivery_error"):
+            answer_callback(callback_id, "Pedido em processamento.")
+            return
+
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE orders SET status='delivering' WHERE id=%s",
+                    (order_id,)
+                )
+            conn.commit()
+
+        answer_callback(callback_id, "Iniciando entrega.")
+
+        try:
+            deliver_files(order)
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE orders SET status='approved' WHERE id=%s",
+                        (order_id,)
+                    )
+                conn.commit()
+
+            send_message(ADMIN_ID, f"✅ Pedido #{order_id} entregue.")
+        except Exception:
+            log.exception("Erro na entrega do pedido %s", order_id)
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE orders SET status='delivery_error' "
+                        "WHERE id=%s",
+                        (order_id,)
+                    )
+                conn.commit()
+
+            send_message(
+                ADMIN_ID,
+                f"⚠️ Erro na entrega do pedido #{order_id}. "
+                "Verifique os IDs e tente novamente."
+            )
+
+
+@app.get("/")
+def home():
+    return "VORTEX MOBILE online", 200
+
+
+@app.get("/health")
+def health():
+    return jsonify({"ok": True, "service": "VORTEX MOBILE"})
+
+
+@app.post("/telegram/webhook")
+def webhook():
+    if not WEBHOOK_SECRET:
+        return jsonify({"error": "Webhook secret não configurado"}), 500
+
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+    if received_secret != WEBHOOK_SECRET:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    update = request.get_json(silent=True) or {}
+
+    try:
+        if "callback_query" in update:
+            handle_callback(update["callback_query"])
+
+        elif "message" in update:
+            message = update["message"]
+            chat_id = message["chat"]["id"]
+            text = message.get("text", "")
+
+            if text.startswith("/start"):
+                show_start(chat_id)
+
+            elif text.startswith("/status"):
+                user_id = message["from"]["id"]
+                with db() as conn:
+                    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        cur.execute("""
+                            SELECT id, status, created_at
+                            FROM orders
+                            WHERE user_id=%s
+                            ORDER BY created_at DESC
+                            LIMIT 5
+                        """, (user_id,))
+                        orders = cur.fetchall()
+
+                if not orders:
+                    send_message(chat_id, "Você ainda não tem pedidos.")
+                else:
+                    lines = [
+                        f"Pedido #{o['id']}: {o['status']}"
+                        for o in orders
+                    ]
+                    send_message(chat_id, "\n".join(lines))
+
+            elif "photo" in message:
+                # Usa o pedido mais recente ainda pendente do cliente.
+                user_id = message["from"]["id"]
+                with db() as conn:
+                    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        cur.execute("""
+                            SELECT id FROM orders
+                            WHERE user_id=%s AND status='pending'
+                            ORDER BY created_at DESC
+                            LIMIT 1
+                        """, (user_id,))
+                        order = cur.fetchone()
+
+                if order:
+                    send_proof_to_admin(message, order["id"])
+                else:
+                    send_message(
+                        chat_id,
+                        "Não encontrei um pedido pendente. "
+                        "Use /start para iniciar uma compra."
+                    )
+
+            else:
+                send_message(
+                    chat_id,
+                    "Use /start para comprar ou /status para consultar pedidos."
+                )
+
+    except Exception:
+        log.exception("Erro ao processar atualização do Telegram")
+
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
